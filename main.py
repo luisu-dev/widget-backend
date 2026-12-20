@@ -7149,6 +7149,7 @@ async def whatsapp_cloud_config(current = Depends(require_user)):
         "display_phone_number": settings.get("meta_whatsapp_display_phone_number") if connected else None,
         "waba_id": settings.get("meta_whatsapp_waba_id") if connected else None,
         "registered": bool(settings.get("meta_whatsapp_registered_at")) if connected else False,
+        "token_expires_at": settings.get("meta_whatsapp_token_expires_at") if connected else None,
     }
 
 
@@ -7176,7 +7177,15 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         if token_resp.status_code >= 400:
             log.warning("WhatsApp Embedded Signup token exchange failed: HTTP %s", token_resp.status_code)
             raise HTTPException(400, "Meta no pudo validar el código de autorización. Intenta conectar nuevamente.")
-        access_token = str(token_resp.json().get("access_token") or "")
+        token_data = token_resp.json()
+        access_token = str(token_data.get("access_token") or "")
+        expires_in = token_data.get("expires_in")
+        token_expires_at = None
+        if expires_in:
+            try:
+                token_expires_at = (datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))).isoformat()
+            except (TypeError, ValueError):
+                token_expires_at = None
         if not access_token:
             raise HTTPException(400, "Meta no devolvió un token de acceso.")
 
@@ -7214,6 +7223,7 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         "meta_whatsapp_display_phone_number": str(phone.get("display_phone_number") or ""),
         "meta_whatsapp_verified_name": str(phone.get("verified_name") or ""),
         "meta_whatsapp_connected_at": datetime.now(timezone.utc).isoformat(),
+        "meta_whatsapp_token_expires_at": token_expires_at,
     })
     await merge_tenant_settings(tenant_slug, settings)
     return {
@@ -7264,7 +7274,7 @@ async def whatsapp_cloud_disconnect(current = Depends(require_user)):
     for key in (
         "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
         "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
-        "meta_whatsapp_connected_at", "meta_whatsapp_registered_at",
+        "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
     ):
         settings.pop(key, None)
     if settings.get("whatsapp_provider") == "meta_cloud":
