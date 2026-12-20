@@ -1340,6 +1340,9 @@ def _twilio_req_is_valid(request: Request, auth_token: str) -> bool:
 
 async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str) -> dict:
     t = await fetch_tenant(tenant_slug)
+    provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
+    if provider == "meta_cloud":
+        return await meta_whatsapp_send_text(t, to_e164, text)
     client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
     if not client_t:
         raise RuntimeError("Twilio no configurado para el tenant")
@@ -7219,7 +7222,7 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
 @app.post("/v1/admin/whatsapp/cloud/register")
 async def whatsapp_cloud_register(body: dict, current = Depends(require_user)):
     pin = str(body.get("pin") or "").strip()
-    if not re.fullmatch(r"\\d{6}", pin):
+    if not re.fullmatch(r"\d{6}", pin):
         raise HTTPException(400, "El PIN de registro debe contener exactamente 6 dígitos.")
     tenant = await fetch_tenant(current["tenant_slug"])
     if not tenant:
