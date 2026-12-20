@@ -803,6 +803,20 @@ def sanitize_public_data(value: Any) -> Any:
         return [sanitize_public_data(item) for item in value]
     return value
 
+def reject_secret_settings_patch(settings: Dict[str, Any]) -> None:
+    """Prevent general settings endpoints from creating or overwriting credentials."""
+    if not isinstance(settings, dict):
+        raise HTTPException(400, "La configuración debe ser un objeto")
+    forbidden = [
+        str(key) for key in settings
+        if any(part in str(key).lower() for part in _SENSITIVE_KEY_PARTS)
+    ]
+    if forbidden:
+        raise HTTPException(
+            400,
+            "Las credenciales se gestionan desde sus integraciones; no se aceptan en ajustes generales."
+        )
+
 def is_acidia_admin(current: dict) -> bool:
     """Only explicitly allowlisted accounts can perform platform-level actions."""
     email = (current.get("email") or "").strip().lower()
@@ -5603,6 +5617,7 @@ async def options_tenant_settings():
 
 @app.put("/v1/admin/tenant/settings", response_model=TenantSettingsOut)
 async def tenant_update_settings(body: TenantSettingsUpdate, current = Depends(require_user)):
+    reject_secret_settings_patch(body.settings)
     tenant_slug = current["tenant_slug"]
     tenant = await fetch_tenant(tenant_slug)
     if not tenant:
@@ -5722,6 +5737,7 @@ async def update_tenant_settings(
     current = Depends(require_user)
 ):
     """Actualizar configuración del tenant (bot_enabled, etc.)."""
+    reject_secret_settings_patch(body.settings)
     if not db_engine:
         raise HTTPException(503, "Database not configured")
 
@@ -6722,6 +6738,7 @@ async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default=
 
     t = await fetch_tenant(tenant)
     _, auth_token_for_signature, _, _ = twilio_cfg_from_tenant(t)
+    auth_token_for_signature = auth_token_for_signature or TWILIO_AUTH_TOKEN
     if not _twilio_req_is_valid(request, auth_token_for_signature):
         raise HTTPException(403, "Invalid Twilio signature")
 
