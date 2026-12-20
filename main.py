@@ -5666,8 +5666,14 @@ async def tenant_list_messages(
     async with db_engine.connect() as conn:
         if fb_user_id:
             result = await conn.execute(
-                text("SELECT page_id FROM facebook_pages WHERE fb_user_id = :fb_user_id"),
-                {"fb_user_id": fb_user_id}
+                text("""
+                    SELECT fp.page_id
+                    FROM facebook_pages fp
+                    JOIN tenants t ON t.slug = fp.tenant_slug
+                    WHERE fp.fb_user_id = :fb_user_id
+                      AND t.owner_user_id = :user_id
+                """),
+                {"fb_user_id": fb_user_id, "user_id": current["id"]}
             )
         else:
             result = await conn.execute(
@@ -6172,11 +6178,19 @@ async def tenant_metrics_overview(
         fb_user_id = current.get("fb_user_id") or tenant_settings.get("fb_user_id")
         if fb_user_id:
             page_query = text("""
-                SELECT tenant_slug FROM facebook_pages
-                WHERE page_id = :page_id AND fb_user_id = :fb_user_id
+                SELECT fp.tenant_slug
+                FROM facebook_pages fp
+                JOIN tenants t ON t.slug = fp.tenant_slug
+                WHERE fp.page_id = :page_id
+                  AND fp.fb_user_id = :fb_user_id
+                  AND t.owner_user_id = :user_id
                 LIMIT 1
             """)
-            page_params = {"page_id": page_id, "fb_user_id": fb_user_id}
+            page_params = {
+                "page_id": page_id,
+                "fb_user_id": fb_user_id,
+                "user_id": current["id"],
+            }
         else:
             page_query = text("""
                 SELECT tenant_slug FROM facebook_pages
