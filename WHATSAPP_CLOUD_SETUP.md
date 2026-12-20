@@ -1,6 +1,6 @@
 # WhatsApp Cloud API — configuración de AcidIA
 
-Esta integración agrega Embedded Signup al dashboard. No reemplaza Twilio automáticamente: el tenant cambia a Meta Cloud API cuando termina correctamente la vinculación.
+Esta integración agrega Embedded Signup al dashboard. No reemplaza Twilio automáticamente: el tenant cambia a Meta Cloud API cuando termina la vinculación y se registra el número con su PIN.
 
 ## 1. Variables en el backend (Render)
 
@@ -37,7 +37,7 @@ Los permisos en Advanced Access/App Review y la verificación de Tech Provider s
 4. Al volver, el backend intercambia el código en servidor, verifica que el número pertenezca al WABA recibido y suscribe la app a los webhooks.
 5. Introduce un PIN de seis dígitos para el registro del número cuando el panel lo solicite. Guarda el PIN de forma segura.
 
-Cuando la conexión se completa, el tenant usa Meta Cloud API para sus mensajes salientes. Los tenants que no estén conectados continúan usando su proveedor configurado (por ejemplo, Twilio).
+El backend conserva Twilio mientras el número de Cloud API siga pendiente de registro. Solo después de que Meta confirme el registro con el PIN, el tenant cambia a Meta Cloud API para los mensajes salientes. Los demás tenants continúan usando su proveedor configurado.
 
 ## 4. Validación antes de producción
 
