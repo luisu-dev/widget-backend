@@ -7116,6 +7116,150 @@ async def whatsapp_request_activation(body: dict, current = Depends(require_user
 
     return {"success": True, "message": "Solicitud enviada correctamente"}
 
+#----------WhatsApp Cloud API / Embedded Signup --------------
+@app.get("/v1/admin/whatsapp/cloud/config")
+async def whatsapp_cloud_config(current = Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = tenant.get("settings") or {}
+    connected = bool(settings.get("meta_whatsapp_access_token") and settings.get("meta_whatsapp_phone_number_id"))
+    return {
+        "app_id": os.getenv("META_APP_ID", "").strip(),
+        "config_id": META_WHATSAPP_CONFIG_ID,
+        "graph_version": META_GRAPH_API_VERSION,
+        "signup_version": META_WHATSAPP_EMBEDDED_SIGNUP_VERSION,
+        "ready": bool(os.getenv("META_APP_ID", "").strip() and os.getenv("META_APP_SECRET", "").strip() and META_WHATSAPP_CONFIG_ID),
+        "connected": connected,
+        "provider": settings.get("whatsapp_provider") if connected else None,
+        "phone_number_id": settings.get("meta_whatsapp_phone_number_id") if connected else None,
+        "display_phone_number": settings.get("meta_whatsapp_display_phone_number") if connected else None,
+        "waba_id": settings.get("meta_whatsapp_waba_id") if connected else None,
+        "registered": bool(settings.get("meta_whatsapp_registered_at")) if connected else False,
+    }
+
+
+@app.post("/v1/admin/whatsapp/cloud/complete")
+async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
+    code = str(body.get("code") or "").strip()
+    waba_id = str(body.get("waba_id") or "").strip()
+    phone_number_id = str(body.get("phone_number_id") or "").strip()
+    business_id = str(body.get("business_id") or "").strip()
+    if not code or not waba_id.isdigit() or not phone_number_id.isdigit():
+        raise HTTPException(400, "Faltan el código de autorización o los IDs válidos de WhatsApp.")
+    app_id = os.getenv("META_APP_ID", "").strip()
+    app_secret = os.getenv("META_APP_SECRET", "").strip()
+    if not app_id or not app_secret or not META_WHATSAPP_CONFIG_ID:
+        raise HTTPException(503, "Falta configurar META_APP_ID, META_APP_SECRET o META_WHATSAPP_CONFIG_ID en el backend.")
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+
+    graph_base = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
+    async with httpx.AsyncClient(timeout=20.0) as cx:
+        token_resp = await cx.get(
+            f"{graph_base}/oauth/access_token",
+            params={"client_id": app_id, "client_secret": app_secret, "code": code},
+        )
+        if token_resp.status_code >= 400:
+            log.warning("WhatsApp Embedded Signup token exchange failed: HTTP %s", token_resp.status_code)
+            raise HTTPException(400, "Meta no pudo validar el código de autorización. Intenta conectar nuevamente.")
+        access_token = str(token_resp.json().get("access_token") or "")
+        if not access_token:
+            raise HTTPException(400, "Meta no devolvió un token de acceso.")
+
+        phones_resp = await cx.get(
+            f"{graph_base}/{waba_id}/phone_numbers",
+            params={"fields": "id,display_phone_number,verified_name"},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if phones_resp.status_code >= 400:
+            log.warning("WhatsApp WABA phone lookup failed: HTTP %s", phones_resp.status_code)
+            raise HTTPException(400, "No se pudo verificar el número dentro de la cuenta de WhatsApp seleccionada.")
+        phone_items = phones_resp.json().get("data") or []
+        phone = next((item for item in phone_items if str(item.get("id")) == phone_number_id), None)
+        if not phone:
+            raise HTTPException(403, "El número seleccionado no pertenece a la cuenta de WhatsApp autorizada.")
+
+        subscribe_resp = await cx.post(
+            f"{graph_base}/{waba_id}/subscribed_apps",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if subscribe_resp.status_code >= 400:
+            log.warning("WhatsApp WABA app subscription failed: HTTP %s", subscribe_resp.status_code)
+            raise HTTPException(502, "Meta no confirmó la suscripción de webhooks. Reintenta la conexión.")
+
+    tenant_slug = current["tenant_slug"]
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    settings.update({
+        "whatsapp_provider": "meta_cloud",
+        "meta_whatsapp_access_token": access_token,
+        "meta_whatsapp_phone_number_id": phone_number_id,
+        "meta_whatsapp_waba_id": waba_id,
+        "meta_whatsapp_business_id": business_id,
+        "meta_whatsapp_display_phone_number": str(phone.get("display_phone_number") or ""),
+        "meta_whatsapp_verified_name": str(phone.get("verified_name") or ""),
+        "meta_whatsapp_connected_at": datetime.now(timezone.utc).isoformat(),
+    })
+    await merge_tenant_settings(tenant_slug, settings)
+    return {
+        "ok": True,
+        "connected": True,
+        "phone_number_id": phone_number_id,
+        "display_phone_number": phone.get("display_phone_number"),
+        "waba_id": waba_id,
+        "registered": False,
+        "message": "WhatsApp Cloud API conectado. Falta registrar el número con tu PIN de 6 dígitos."
+    }
+
+
+@app.post("/v1/admin/whatsapp/cloud/register")
+async def whatsapp_cloud_register(body: dict, current = Depends(require_user)):
+    pin = str(body.get("pin") or "").strip()
+    if not re.fullmatch(r"\\d{6}", pin):
+        raise HTTPException(400, "El PIN de registro debe contener exactamente 6 dígitos.")
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    access_token = str(settings.get("meta_whatsapp_access_token") or "")
+    phone_number_id = str(settings.get("meta_whatsapp_phone_number_id") or "")
+    if not access_token or not phone_number_id:
+        raise HTTPException(409, "Primero conecta una cuenta mediante Embedded Signup.")
+    async with httpx.AsyncClient(timeout=20.0) as cx:
+        response = await cx.post(
+            f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{phone_number_id}/register",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"messaging_product": "whatsapp", "pin": pin},
+        )
+    if response.status_code >= 400:
+        log.warning("WhatsApp phone registration failed: HTTP %s", response.status_code)
+        raise HTTPException(400, "Meta no pudo registrar el número. Verifica el PIN y el estado del número en WhatsApp Manager.")
+    settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
+    await merge_tenant_settings(current["tenant_slug"], settings)
+    return {"ok": True, "registered": True, "message": "Número registrado correctamente en WhatsApp Cloud API."}
+
+
+@app.delete("/v1/admin/whatsapp/cloud")
+async def whatsapp_cloud_disconnect(current = Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    for key in (
+        "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
+        "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
+        "meta_whatsapp_connected_at", "meta_whatsapp_registered_at",
+    ):
+        settings.pop(key, None)
+    if settings.get("whatsapp_provider") == "meta_cloud":
+        settings.pop("whatsapp_provider", None)
+    await merge_tenant_settings(current["tenant_slug"], settings)
+    return {"ok": True, "connected": False}
+
+
 #----------Integración Twilio WhatsApp --------------
 @app.post("/v1/admin/twilio/configure")
 async def twilio_configure(body: dict, current = Depends(require_user)):
