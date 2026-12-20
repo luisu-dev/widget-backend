@@ -23,6 +23,7 @@ interface CloudConfig {
   waba_id?: string | null;
   registered?: boolean;
   webhook_url?: string;
+  token_expires_at?: string | null;
 }
 
 interface SignupInfo {
@@ -244,6 +245,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
             <div className="text-xs text-gray-400">Número de WhatsApp</div>
             <div className="mt-1 font-mono text-white">{config.display_phone_number || config.phone_number_id}</div>
             <div className="mt-2 text-xs text-gray-400">WABA ID: {config.waba_id}</div>
+            {config.token_expires_at && <div className="mt-1 text-xs text-gray-500">Token expira: {new Date(config.token_expires_at).toLocaleString()}</div>}
             <div className="mt-1 text-xs text-gray-400">Estado: {config.registered ? 'Número registrado' : 'Pendiente de PIN de registro'}</div>
             {config.webhook_url && <div className="mt-3 border-t border-white/10 pt-2"><div className="text-xs text-gray-400">Webhook de Meta</div><div className="mt-1 break-all font-mono text-xs text-gray-300">{config.webhook_url}</div><p className="mt-1 text-xs text-gray-500">Configura esta URL en Webhooks de tu aplicación Meta y suscribe whatsapp_business_account → messages.</p></div>}
           </div>
