@@ -166,6 +166,9 @@ STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
 GRAPH = "https://graph.facebook.com/v20.0"
+META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
+META_WHATSAPP_CONFIG_ID = os.getenv("META_WHATSAPP_CONFIG_ID", "").strip()
+META_WHATSAPP_EMBEDDED_SIGNUP_VERSION = (os.getenv("META_WHATSAPP_EMBEDDED_SIGNUP_VERSION", "v5") or "v5").strip()
 INSTAGRAM_GRAPH = "https://graph.instagram.com"
 GOOGLE_CALENDAR_DEFAULT_ID = os.getenv("GOOGLE_CALENDAR_DEFAULT_ID", "").strip()
 GOOGLE_CALENDAR_DEFAULT_TZ = os.getenv("GOOGLE_CALENDAR_DEFAULT_TZ", "America/Mexico_City").strip() or "America/Mexico_City"
@@ -1676,6 +1679,17 @@ async def fetch_tenant(slug: str) -> Optional[dict]:
             {"slug": slug}
         )).first()
     return dict(row._mapping) if row else None
+
+async def resolve_tenant_by_whatsapp_phone_id(phone_number_id: str) -> str:
+    """Resolve a Cloud API webhook to the tenant that owns its phone number."""
+    if not db_engine or not phone_number_id:
+        return ""
+    async with db_engine.connect() as conn:
+        row = (await conn.execute(
+            text("SELECT slug FROM tenants WHERE settings->>'meta_whatsapp_phone_number_id' = :phone_number_id LIMIT 1"),
+            {"phone_number_id": phone_number_id}
+        )).first()
+    return str(row.slug) if row else ""
 
 async def resolve_tenant_by_page_or_ig_id(page_or_ig_id: str) -> str:
     """Resuelve el tenant_slug desde una page_id o ig_user_id.
