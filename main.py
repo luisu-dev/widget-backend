@@ -2590,6 +2590,8 @@ async def widget_bootstrap(tenant: str):
             widget_chips.append("Contactar por WhatsApp")
         if not widget_chips:
             widget_chips = ["Solicitar cotización", "Más información"]
+    # Este endpoint es público: nunca exponer credenciales de integraciones al widget.
+    tenant_obj["settings"] = sanitize_public_data(settings)
     return {
         "tenant": tenant_obj,
         "ui": {
@@ -5443,6 +5445,7 @@ async def facebook_update_page_settings(
 ):
     """Actualiza la configuración específica de una página de Facebook."""
     tenant_slug = current["tenant_slug"]
+    reject_secret_settings_patch(settings)
 
     if not db_engine:
         raise HTTPException(503, "Database not configured")
@@ -5497,7 +5500,7 @@ async def facebook_get_page_settings(
         if not row:
             raise HTTPException(404, "Página no encontrada")
 
-        return {"settings": row[0] or {}}
+        return {"settings": sanitize_public_data(row[0] or {})}
 
 
 # ── Admin endpoints ────────────────────────────────────────────────────
