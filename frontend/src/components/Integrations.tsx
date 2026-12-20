@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import FacebookConnect from './dashboard/FacebookConnect';
+import WhatsAppCloudConnect from './WhatsAppCloudConnect';
 
 import { API_BASE } from '../config'
 
@@ -613,6 +614,9 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
         {activeSection === 'whatsapp' && (
           <div className="px-6 py-4 border-t border-white/10 bg-black/20 space-y-4">
+            <WhatsAppCloudConnect token={token} onConnectionChange={handleConnectionChange} />
+            <div className="border-t border-white/10 pt-4">
+              <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-gray-500">Proveedor alternativo: Twilio</div>
             {whatsappStatus?.configured ? (
               <div className="space-y-3">
                 <div className="flex items-center gap-2">
