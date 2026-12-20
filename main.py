@@ -166,7 +166,8 @@ STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
 META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
-GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
+META_WHATSAPP_GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
+GRAPH = "https://graph.facebook.com/v20.0"
 META_WHATSAPP_CONFIG_ID = os.getenv("META_WHATSAPP_CONFIG_ID", "").strip()
 META_WHATSAPP_EMBEDDED_SIGNUP_VERSION = (os.getenv("META_WHATSAPP_EMBEDDED_SIGNUP_VERSION", "v5") or "v5").strip()
 INSTAGRAM_GRAPH = "https://graph.instagram.com"
@@ -2097,7 +2098,7 @@ async def meta_whatsapp_send_text(t: dict | None, to_e164_or_digits: str, text_o
     }
     async with httpx.AsyncClient(timeout=12.0) as cx:
         resp = await cx.post(
-            f"{GRAPH}/{phone_number_id}/messages",
+            f"{META_WHATSAPP_GRAPH}/{phone_number_id}/messages",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json=payload,
         )
