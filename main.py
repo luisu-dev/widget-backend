@@ -165,8 +165,8 @@ META_SEEN_MAX = env_int("META_SEEN_MAX", 500)
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
-GRAPH = "https://graph.facebook.com/v20.0"
 META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
+GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
 META_WHATSAPP_CONFIG_ID = os.getenv("META_WHATSAPP_CONFIG_ID", "").strip()
 META_WHATSAPP_EMBEDDED_SIGNUP_VERSION = (os.getenv("META_WHATSAPP_EMBEDDED_SIGNUP_VERSION", "v5") or "v5").strip()
 INSTAGRAM_GRAPH = "https://graph.instagram.com"
@@ -7133,7 +7133,8 @@ async def whatsapp_cloud_config(current = Depends(require_user)):
         "config_id": META_WHATSAPP_CONFIG_ID,
         "graph_version": META_GRAPH_API_VERSION,
         "signup_version": META_WHATSAPP_EMBEDDED_SIGNUP_VERSION,
-        "ready": bool(os.getenv("META_APP_ID", "").strip() and os.getenv("META_APP_SECRET", "").strip() and META_WHATSAPP_CONFIG_ID),
+        "ready": bool(os.getenv("META_APP_ID", "").strip() and os.getenv("META_APP_SECRET", "").strip() and os.getenv("META_VERIFY_TOKEN", "").strip() and META_WHATSAPP_CONFIG_ID),
+        "webhook_url": f"{os.getenv('BACKEND_URL', '').rstrip('/')}/v1/meta/webhook" if os.getenv("BACKEND_URL", "").strip() else "",
         "connected": connected,
         "provider": settings.get("whatsapp_provider") if connected else None,
         "phone_number_id": settings.get("meta_whatsapp_phone_number_id") if connected else None,
