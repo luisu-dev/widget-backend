@@ -1690,7 +1690,7 @@ async def resolve_tenant_by_whatsapp_phone_id(phone_number_id: str) -> str:
         return ""
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT slug FROM tenants WHERE settings->>'meta_whatsapp_phone_number_id' = :phone_number_id LIMIT 1"),
+            text("SELECT slug FROM tenants WHERE COALESCE(settings->>'meta_whatsapp_phone_number_id', settings->>'whatsapp_cloud_phone_number_id') = :phone_number_id LIMIT 1"),
             {"phone_number_id": phone_number_id}
         )).first()
     return str(row.slug) if row else ""
@@ -2796,12 +2796,19 @@ async def meta_webhook_events(
                     # Resolve tenant by phone_number_id so a shared webhook cannot
                     # route one customer's WhatsApp messages into another tenant.
                     tenant_slug = await resolve_tenant_by_whatsapp_phone_id(phone_number_id)
-                    if not tenant_slug and tenant:
-                        tenant_slug = tenant.strip()
-                    if not tenant_slug or not valid_slug(tenant_slug):
+                    t = await fetch_tenant(tenant_slug) if tenant_slug else None
+                    if not tenant_slug:
+                        # Legacy per-tenant webhook URLs may include a tenant query param.
+                        # Accept that fallback only when its configured phone ID matches.
+                        fallback_slug = (tenant or os.getenv("PUBLIC_WHATSAPP_TENANT", "")).strip()
+                        if fallback_slug and valid_slug(fallback_slug):
+                            fallback_tenant = await fetch_tenant(fallback_slug)
+                            _, fallback_phone_id = meta_whatsapp_cfg_from_tenant(fallback_tenant)
+                            if fallback_phone_id == phone_number_id:
+                                tenant_slug, t = fallback_slug, fallback_tenant
+                    if not tenant_slug or not t:
                         log.warning(f"[{rid}] WhatsApp Cloud phone_number_id sin tenant asociado: {phone_number_id}")
                         continue
-                    t = await fetch_tenant(tenant_slug)
                     for msg in value.get("messages", []) or []:
                         mid = str(msg.get("id") or "")
                         if meta_message_seen(mid):
