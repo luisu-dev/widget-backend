@@ -849,6 +849,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                 </div>
               </div>
             )}
+            </div>
           </div>
         )}
       </div>
