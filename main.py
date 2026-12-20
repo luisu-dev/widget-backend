@@ -138,13 +138,14 @@ PROXY_IP_HEADER = os.getenv("PROXY_IP_HEADER", "").lower()
 AUTH_SECRET    = os.getenv("AUTH_SECRET", "").strip()
 AUTH_TOKEN_TTL_MINUTES = env_int("AUTH_TOKEN_TTL", 60)
 PASSWORD_RESET_TOKEN_TTL_MINUTES = env_int("PASSWORD_RESET_TOKEN_TTL", 60)
+ACIDIA_ADMIN_EMAILS = {e.strip().lower() for e in os.getenv("ACIDIA_ADMIN_EMAILS", "").split(",") if e.strip()}
 FRONTEND_BASE_URL = (os.getenv("FRONTEND_URL", "http://localhost:5173") or "http://localhost:5173").strip().rstrip("/")
 
 TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
 TWILIO_AUTH_TOKEN  = os.getenv("TWILIO_AUTH_TOKEN", "")
 TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "")
 TWILIO_SMS_FROM       = os.getenv("TWILIO_SMS_FROM", "")
-TWILIO_VALIDATE_SIGNATURE = as_bool(os.getenv("TWILIO_VALIDATE_SIGNATURE"), False)
+TWILIO_VALIDATE_SIGNATURE = as_bool(os.getenv("TWILIO_VALIDATE_SIGNATURE"), True)
 
 # Resend (Email Service)
 SHOPIFY_CLIENT_ID     = os.getenv("SHOPIFY_CLIENT_ID", "").strip()
@@ -788,13 +789,24 @@ def validate_booking_field_value(field_key: str, raw_value: str) -> tuple[bool, 
 def valid_slug(slug: str) -> bool:
     return bool(re.fullmatch(r"[a-z0-9\-]{1,40}", (slug or "")))
 
-_ACIDIA_SLUGS = {"acid-ia", "acidia", "acidium"}
+_SENSITIVE_KEY_PARTS = ("token", "secret", "password", "api_key", "private_key", "credential")
+
+def sanitize_public_data(value: Any) -> Any:
+    """Remove credentials recursively before returning tenant data to a browser."""
+    if isinstance(value, dict):
+        return {
+            key: sanitize_public_data(item)
+            for key, item in value.items()
+            if not any(part in str(key).lower() for part in _SENSITIVE_KEY_PARTS)
+        }
+    if isinstance(value, list):
+        return [sanitize_public_data(item) for item in value]
+    return value
 
 def is_acidia_admin(current: dict) -> bool:
-    """Devuelve True si el usuario pertenece al tenant administrador de Acidia."""
-    slug = (current.get("tenant_slug") or "").lower()
-    email = (current.get("email") or "").lower()
-    return slug in _ACIDIA_SLUGS or email.endswith("@acidia.app")
+    """Only explicitly allowlisted accounts can perform platform-level actions."""
+    email = (current.get("email") or "").strip().lower()
+    return bool(email and email in ACIDIA_ADMIN_EMAILS)
 
 #---- Modelos de Checkout 
 
@@ -2598,7 +2610,7 @@ def generate_answer(messages: list[dict]) -> str:
 
 @app.post("/v1/chat", response_model=ChatOut)
 async def chat(input: ChatIn, request: Request, tenant: str = Query(default="")):
-    key = input.sessionId or get_client_ip(request)
+    key = f"{tenant or 'public'}:{get_client_ip(request)}"
     if is_rate_limited(key):
         raise HTTPException(status_code=429, detail="Too many requests")
     sid = ensure_session(input.sessionId)
@@ -2674,8 +2686,8 @@ def _validate_meta_signature(request: Request, body: bytes) -> bool:
     ig_secret = os.getenv("META_INSTAGRAM_APP_SECRET", "").strip()
 
     if not fb_secret and not ig_secret:
-        log.warning("Ningún secreto configurado, saltando validación de firma")
-        return True
+        log.error("Webhook de Meta rechazado: no hay META_APP_SECRET configurado")
+        return False
 
     signature = request.headers.get("X-Hub-Signature-256", "")
     if not signature:
@@ -2715,15 +2727,7 @@ def _validate_meta_signature(request: Request, body: bytes) -> bool:
                 return True
 
         # Si ninguno funcionó, loguear detalles
-        log.warning(f"❌ Firma de Meta inválida con ambos secretos")
-        log.warning(f"   Expected hash: {expected_hash[:10]}...")
-        if fb_secret:
-            computed_hash_fb = hmac.new(fb_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-            log.warning(f"   FB computed: {computed_hash_fb[:10]}...")
-        if ig_secret:
-            computed_hash_ig = hmac.new(ig_secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-            log.warning(f"   IG computed: {computed_hash_ig[:10]}...")
-
+        log.warning("Firma de Meta inválida")
         return False
 
     except Exception as e:
@@ -3465,7 +3469,7 @@ async def meta_send_text_with_refresh(tenant_slug: str, recipient_id: str, text:
 async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(default="")):
     if tenant and not valid_slug(tenant):
         raise HTTPException(400, "Invalid tenant")
-    key = input.sessionId or get_client_ip(request)
+    key = f"{tenant or 'public'}:{get_client_ip(request)}"
     if is_rate_limited(key):
         raise HTTPException(status_code=429, detail="Too many requests")
 
@@ -4073,7 +4077,7 @@ async def auth_me(current = Depends(require_user)):
             "tenant": current["tenant_slug"],
             "role": current.get("role"),
         },
-        "tenant": tenant,
+        "tenant": sanitize_public_data(tenant),
     }
 
 
@@ -4122,6 +4126,7 @@ async def get_user_tenants(current = Depends(require_user)):
             )
 
             tenant_data["has_facebook"] = fb_count > 0
+            tenant_data["settings"] = sanitize_public_data(settings)
             tenant_data["integrations"] = {
                 "facebook": fb_count > 0,
                 "stripe": bool(tenant_data.get("stripe_acct")),
@@ -5588,7 +5593,7 @@ async def tenant_get_settings(current = Depends(require_user)):
         slug=tenant["slug"],
         name=tenant["name"],
         whatsapp=tenant.get("whatsapp"),
-        settings=tenant.get("settings") or {}
+        settings=sanitize_public_data(tenant.get("settings") or {})
     )
 
 
@@ -5618,7 +5623,7 @@ async def tenant_update_settings(body: TenantSettingsUpdate, current = Depends(r
         slug=tenant_updated["slug"],
         name=tenant_updated["name"],
         whatsapp=tenant_updated.get("whatsapp"),
-        settings=tenant_updated.get("settings") or {}
+        settings=sanitize_public_data(tenant_updated.get("settings") or {})
     )
 
 
@@ -5670,8 +5675,8 @@ async def tenant_list_messages(
             page_data = result.mappings().first()
             if page_data:
                 tenant_filter = page_data["tenant_slug"]
-        # Si conocemos las páginas conectadas, validar acceso
-        if connected_page_ids and page_id not in connected_page_ids:
+        # Exigir pertenencia explícita. Una lista vacía nunca debe desactivar el control de acceso.
+        if page_id not in connected_page_ids:
             raise HTTPException(403, "No tienes acceso a esta página")
 
     clauses = ["tenant_slug = :tenant"]
@@ -5738,7 +5743,7 @@ async def update_tenant_settings(
             {"settings": json.dumps(new_settings), "slug": tenant_slug}
         )
 
-    return {"ok": True, "settings": new_settings}
+    return {"ok": True, "settings": sanitize_public_data(new_settings)}
 
 
 @app.get("/v1/admin/google-calendar/settings")
@@ -6142,18 +6147,32 @@ async def tenant_metrics_overview(
     if not db_engine:
         raise HTTPException(503, "Database not configured")
 
-    # Si se especifica page_id, obtener el tenant de esa página
+    # Resolver page_id solo dentro de las páginas vinculadas al usuario autenticado.
     tenant = current["tenant_slug"]
 
-    if page_id and db_engine:
+    if page_id:
+        tenant_record = await fetch_tenant(tenant)
+        tenant_settings = (tenant_record.get("settings") or {}) if tenant_record else {}
+        fb_user_id = current.get("fb_user_id") or tenant_settings.get("fb_user_id")
+        if fb_user_id:
+            page_query = text("""
+                SELECT tenant_slug FROM facebook_pages
+                WHERE page_id = :page_id AND fb_user_id = :fb_user_id
+                LIMIT 1
+            """)
+            page_params = {"page_id": page_id, "fb_user_id": fb_user_id}
+        else:
+            page_query = text("""
+                SELECT tenant_slug FROM facebook_pages
+                WHERE page_id = :page_id AND tenant_slug = :tenant
+                LIMIT 1
+            """)
+            page_params = {"page_id": page_id, "tenant": tenant}
         async with db_engine.connect() as conn:
-            result = await conn.execute(
-                text("SELECT tenant_slug FROM facebook_pages WHERE page_id = :page_id"),
-                {"page_id": page_id}
-            )
-            page_data = result.mappings().first()
-            if page_data:
-                tenant = page_data["tenant_slug"]
+            page_data = (await conn.execute(page_query, page_params)).mappings().first()
+        if not page_data:
+            raise HTTPException(403, "No tienes acceso a esta página")
+        tenant = page_data["tenant_slug"]
 
     # Construir filtros dinámicamente
     page_filter = "AND page_id = :page_id" if page_id else ""
@@ -7215,13 +7234,31 @@ async def shopify_oauth_start(shop: str = Query(...), current = Depends(require_
 
 @app.get("/v1/admin/shopify/callback")
 async def shopify_oauth_callback(
+    request: Request,
     code: str = Query(...),
     shop: str = Query(...),
     state: str = Query(...),
-    hmac: str = Query(default=""),
+    shopify_hmac: str = Query(default="", alias="hmac"),
 ):
     """Callback OAuth de Shopify — intercambia el code por un access token."""
     from starlette.responses import RedirectResponse
+
+    # Validar dominio y firma HMAC antes de consumir el state o contactar al host.
+    shop_domain = shop.strip().lower()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*\.myshopify\.com", shop_domain):
+        raise HTTPException(400, "Dominio de Shopify inválido")
+    if not shopify_hmac or not SHOPIFY_CLIENT_SECRET:
+        raise HTTPException(403, "Firma de Shopify ausente")
+    signed_params = sorted(
+        (key, value)
+        for key, value in request.query_params.multi_items()
+        if key not in {"hmac", "signature"}
+    )
+    message = "&".join(f"{key}={value}" for key, value in signed_params)
+    expected_hmac = hmac.new(SHOPIFY_CLIENT_SECRET.encode("utf-8"), message.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected_hmac, shopify_hmac):
+        raise HTTPException(403, "Firma de Shopify inválida")
+    shop = shop_domain
 
     # Verificar state (DB primero, fallback a memoria)
     entry = await _pop_shopify_state(state)
