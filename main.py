@@ -2785,18 +2785,19 @@ async def meta_webhook_events(
 
         for entry in payload.get("entry", []):
             if obj == "whatsapp_business_account":
-                tenant_slug = (tenant or os.getenv("PUBLIC_WHATSAPP_TENANT", "acidia")).strip()
-                if tenant_slug and not valid_slug(tenant_slug):
-                    log.warning(f"[{rid}] tenant inválido en WhatsApp Cloud webhook: {tenant_slug}")
-                    continue
-                tenant_slug = tenant_slug or "acidia"
-                t = await fetch_tenant(tenant_slug)
-
                 for ch in entry.get("changes", []) or []:
                     value = (ch.get("value") or {}) if isinstance(ch.get("value"), dict) else {}
                     metadata = value.get("metadata") or {}
                     phone_number_id = str(metadata.get("phone_number_id") or "")
-
+                    # Resolve tenant by phone_number_id so a shared webhook cannot
+                    # route one customer's WhatsApp messages into another tenant.
+                    tenant_slug = await resolve_tenant_by_whatsapp_phone_id(phone_number_id)
+                    if not tenant_slug and tenant:
+                        tenant_slug = tenant.strip()
+                    if not tenant_slug or not valid_slug(tenant_slug):
+                        log.warning(f"[{rid}] WhatsApp Cloud phone_number_id sin tenant asociado: {phone_number_id}")
+                        continue
+                    t = await fetch_tenant(tenant_slug)
                     for msg in value.get("messages", []) or []:
                         mid = str(msg.get("id") or "")
                         if meta_message_seen(mid):
