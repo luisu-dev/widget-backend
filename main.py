@@ -7200,7 +7200,6 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         raise HTTPException(404, "Tenant no encontrado")
     settings = dict(tenant.get("settings") or {})
     settings.update({
-        "whatsapp_provider": "meta_cloud",
         "meta_whatsapp_access_token": access_token,
         "meta_whatsapp_phone_number_id": phone_number_id,
         "meta_whatsapp_waba_id": waba_id,
@@ -7244,6 +7243,7 @@ async def whatsapp_cloud_register(body: dict, current = Depends(require_user)):
         log.warning("WhatsApp phone registration failed: HTTP %s", response.status_code)
         raise HTTPException(400, "Meta no pudo registrar el número. Verifica el PIN y el estado del número en WhatsApp Manager.")
     settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
+    settings["whatsapp_provider"] = "meta_cloud"
     await merge_tenant_settings(current["tenant_slug"], settings)
     return {"ok": True, "registered": True, "message": "Número registrado correctamente en WhatsApp Cloud API."}
 
