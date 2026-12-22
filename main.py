@@ -1341,6 +1341,19 @@ async def on_startup():
                     )
                 """))
                 await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS mercadolibre_pending_answers (
+                        id BIGSERIAL PRIMARY KEY,
+                        tenant_slug TEXT NOT NULL,
+                        question_id BIGINT NOT NULL,
+                        question_text TEXT NOT NULL,
+                        draft_text TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        approved_at TIMESTAMPTZ,
+                        UNIQUE (tenant_slug, question_id)
+                    )
+                """))
+                await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS password_reset_tokens (
                         id BIGSERIAL PRIMARY KEY,
                         user_id INTEGER NOT NULL,
@@ -1703,6 +1716,12 @@ class OnboardingUpdateIn(BaseModel):
 class MercadoLibreAnswerIn(BaseModel):
     question_id: int = Field(gt=0)
     text: str = Field(min_length=1, max_length=2000)
+
+class MercadoLibreDraftIn(BaseModel):
+    question_id: int = Field(gt=0)
+    question_text: str = Field(min_length=1, max_length=2000)
+    item_title: Optional[str] = Field(default=None, max_length=200)
+    draft_text: Optional[str] = Field(default=None, max_length=2000)
 
 
 class TenantSettingsUpdate(BaseModel):
@@ -8093,19 +8112,114 @@ async def mercadolibre_questions(current=Depends(require_feature("mercadolibre")
     return response.json()
 
 
-@app.post("/v1/admin/mercadolibre/answer")
-async def mercadolibre_answer(body: MercadoLibreAnswerIn, current=Depends(require_feature("mercadolibre"))):
-    _, access_token = await _mercadolibre_access_token(current["tenant_slug"])
+async def _publish_mercadolibre_answer(tenant_slug: str, question_id: int, answer_text: str) -> dict:
+    _, access_token = await _mercadolibre_access_token(tenant_slug)
     async with httpx.AsyncClient(timeout=15.0) as cx:
         response = await cx.post(
             "https://api.mercadolibre.com/answers",
-            json={"question_id": body.question_id, "text": body.text.strip()},
+            json={"question_id": question_id, "text": answer_text},
             headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
         )
     if response.status_code >= 400:
-        log.warning("Mercado Libre answer failed tenant=%s status=%s", current["tenant_slug"], response.status_code)
+        log.warning("Mercado Libre answer failed tenant=%s status=%s", tenant_slug, response.status_code)
         raise HTTPException(502, "Mercado Libre no aceptó la respuesta.")
-    return {"ok": True, "answer": response.json()}
+    return response.json()
+
+
+async def handle_mercadolibre_approval_command(tenant_slug: str, from_number: str, message: str) -> Optional[str]:
+    match = re.fullmatch(r"\s*(APROBAR|RECHAZAR)\s+(\d+)\s*", message or "", flags=re.IGNORECASE)
+    if not match or not db_engine:
+        return None
+    tenant = await fetch_tenant(tenant_slug)
+    settings = (tenant or {}).get("settings") or {}
+    onboarding = settings.get("onboarding") or {}
+    authorized_phone = onboarding.get("notification_phone") or settings.get("orders_notify_phone") or settings.get("contact_phone")
+    if not authorized_phone or norm_phone(str(authorized_phone)) != norm_phone(from_number):
+        return "Este número no está autorizado para aprobar respuestas de Mercado Libre."
+    action = match.group(1).upper()
+    pending_id = int(match.group(2))
+    async with db_engine.connect() as conn:
+        row = (await conn.execute(text("""
+            SELECT id, question_id, draft_text, status
+            FROM mercadolibre_pending_answers
+            WHERE id = :id AND tenant_slug = :tenant
+        """), {"id": pending_id, "tenant": tenant_slug})).first()
+    if not row:
+        return "No encontré esa solicitud de respuesta."
+    if row.status != "pending":
+        return f"Esta solicitud ya fue procesada ({row.status})."
+    if action == "RECHAZAR":
+        async with db_engine.begin() as conn:
+            await conn.execute(text("""
+                UPDATE mercadolibre_pending_answers
+                SET status = 'rejected'
+                WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+            """), {"id": pending_id, "tenant": tenant_slug})
+        return f"Respuesta {pending_id} rechazada. No se publicó en Mercado Libre."
+    await _publish_mercadolibre_answer(tenant_slug, int(row.question_id), str(row.draft_text))
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE mercadolibre_pending_answers
+            SET status = 'approved', approved_at = NOW()
+            WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+        """), {"id": pending_id, "tenant": tenant_slug})
+    return f"Respuesta {pending_id} publicada correctamente en Mercado Libre."
+
+
+@app.post("/v1/admin/mercadolibre/draft")
+async def mercadolibre_create_draft(body: MercadoLibreDraftIn, current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    onboarding = settings.get("onboarding") or {}
+    target_phone = onboarding.get("notification_phone") or settings.get("orders_notify_phone") or settings.get("contact_phone")
+    if not target_phone:
+        raise HTTPException(400, "Configura primero el número de notificaciones en tu perfil de negocio.")
+    draft_text = (body.draft_text or "").strip()
+    if not draft_text:
+        messages = [
+            {"role": "system", "content": "Redacta una respuesta breve, clara y útil para una pregunta de comprador en Mercado Libre. No inventes disponibilidad, garantías, precios ni condiciones. Si falta información, indica que el vendedor confirmará el dato."},
+            {"role": "user", "content": f"Producto: {body.item_title or 'No especificado'}\nPregunta: {body.question_text}\nRedacta solo la respuesta propuesta."},
+        ]
+        response = await tracked_chat_completion(current["tenant_slug"], messages)
+        draft_text = (response.choices[0].message.content or "").strip()
+    if not draft_text:
+        raise HTTPException(502, "No se pudo generar una propuesta de respuesta.")
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    async with db_engine.begin() as conn:
+        row = (await conn.execute(text("""
+            INSERT INTO mercadolibre_pending_answers
+                (tenant_slug, question_id, question_text, draft_text, status)
+            VALUES (:tenant, :question_id, :question_text, :draft_text, 'pending')
+            ON CONFLICT (tenant_slug, question_id) DO UPDATE SET
+                question_text = EXCLUDED.question_text,
+                draft_text = EXCLUDED.draft_text,
+                status = 'pending',
+                created_at = NOW(),
+                approved_at = NULL
+            WHERE mercadolibre_pending_answers.status != 'approved'
+            RETURNING id
+        """), {
+            "tenant": current["tenant_slug"],
+            "question_id": body.question_id,
+            "question_text": body.question_text,
+            "draft_text": draft_text,
+        })).first()
+    if not row:
+        raise HTTPException(409, "Esta pregunta ya fue respondida y aprobada.")
+    approval_message = (
+        f"AcidIA · Mercado Libre\nPregunta: {body.question_text}\n\n"
+        f"Respuesta propuesta:\n{draft_text}\n\n"
+        f"Responde APROBAR {row.id} para publicarla o RECHAZAR {row.id} para descartarla."
+    )
+    await twilio_send_whatsapp(current["tenant_slug"], str(target_phone), approval_message, category="utility")
+    return {"ok": True, "pending_answer_id": row.id, "draft_text": draft_text, "sent_to": target_phone}
+
+
+@app.post("/v1/admin/mercadolibre/answer")
+async def mercadolibre_answer(body: MercadoLibreAnswerIn, current=Depends(require_feature("mercadolibre"))):
+    answer = await _publish_mercadolibre_answer(current["tenant_slug"], body.question_id, body.text.strip())
+    return {"ok": True, "answer": answer}
 
 
 # ── Catálogo interno administrado por AcidIA (Stripe Connect) ──────────
