@@ -2431,12 +2431,16 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
     slug = (t or {}).get("slug", "")
     if not slug:
         return []
+    from plan_entitlements import has_feature
+    plan_key = s.get("plan_key") or "starter_web"
+    shopify_entitled = has_feature(plan_key, "shopify")
     now = time.time()
     cached = CATALOG_CACHE.get(slug)
     if cached and (now - cached.get("at", 0)) < CATALOG_TTL_SECONDS:
-        return cached.get("items", []) or []
+        if cached.get("source") != "shopify" or shopify_entitled:
+            return cached.get("items", []) or []
 
-    shopify_available = bool(s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
+    shopify_available = bool(shopify_entitled and s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
     stripe_available = bool(_tenant_stripe_acct(t))
     selected_source = str(s.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
     # Si la fuente guardada se desconectó, utiliza la única fuente que siga disponible.
@@ -2456,11 +2460,11 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
             items = await fetch_stripe_catalog(t)
         else:
             items = []
-        CATALOG_CACHE[slug] = {"at": now, "items": items}
+        CATALOG_CACHE[slug] = {"at": now, "items": items, "source": selected_source}
         return items
     except Exception as e:
         log.error(f"{selected_source} catalog failed for {slug}: {type(e).__name__}: {e}")
-        return cached.get("items", []) if cached and cached.get("source") == selected_source else []
+        return cached.get("items", []) if cached and cached.get("source") == selected_source and (selected_source != "shopify" or shopify_entitled) else []
 
 def summarize_catalog_for_prompt(items: list[dict], max_items: int = 14, max_desc: int = 120) -> str:
     if not items:
