@@ -4331,6 +4331,7 @@ async def auth_me(current = Depends(require_user)):
         "plan": (tenant or {}).get("settings", {}).get("plan_key", "starter_web"),
         "plan_origin": (tenant or {}).get("settings", {}).get("signup_source"),
         "onboarding_complete": (tenant or {}).get("settings", {}).get("onboarding_complete", True),
+        "onboarding_step": (tenant or {}).get("settings", {}).get("onboarding_step", 0),
         "onboarding": (tenant or {}).get("settings", {}).get("onboarding", {}),
     }
 
