@@ -28,6 +28,7 @@ export default function Onboarding() {
   const navigate = useNavigate()
   const token = localStorage.getItem('zia_token') || ''
   const [step, setStep] = useState(0)
+  const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -41,6 +42,7 @@ export default function Onboarding() {
         if (!response.ok) throw new Error('No se pudo cargar tu cuenta.')
         if (profile.onboarding_complete) { navigate('/dashboard', { replace: true }); return }
         const saved = profile.onboarding || {}
+        setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : 'starter_web')
         setData(prev => ({ ...prev, ...saved }))
         setStep(Number(profile.onboarding_step || 0))
       })
@@ -108,6 +110,10 @@ export default function Onboarding() {
               ['Stripe', 'Acepta pagos y administra tu catálogo interno.'],
               ['Facebook e Instagram', 'Conecta mensajes y comentarios de Meta.'],
               ['WhatsApp Business', 'Atiende conversaciones desde WhatsApp.'],
+              ...(planKey === 'ecommerce' ? [
+                ['Shopify', 'Sincroniza tu tienda y catálogo.'],
+                ['Mercado Libre', 'Gestiona preguntas y respuestas de tus publicaciones.'],
+              ] : []),
             ].map(([name, description]) => <div key={name} className="rounded-xl p-4 border flex items-start gap-3" style={{ borderColor: 'var(--md-outline-variant)' }}><span className="mt-1 h-2 w-2 rounded-full" style={{ background: 'var(--md-primary)' }} /><div><p className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>{name}</p><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>{description}</p></div><span className="ml-auto text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>Opcional</span></div>)}
             <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Puedes conectar cada servicio desde la sección Integraciones de Acid Dash. No necesitas tenerlos listos para continuar.</p>
           </div>}
@@ -125,7 +131,7 @@ export default function Onboarding() {
           </>}
 
           {step === 3 && <div className="space-y-3">
-            <p style={{ color: 'var(--md-on-surface)' }}>Tu cuenta ya tiene acceso al paquete asignado. Puedes terminar ahora y conectar tus servicios cuando estés listo.</p>
+            <p style={{ color: 'var(--md-on-surface)' }}>Tu cuenta ya tiene acceso al paquete <strong>{planKey === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</strong>. Puedes terminar ahora y conectar tus servicios cuando estés listo.</p>
             <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>No perderás esta configuración si sales y vuelves más tarde.</p>
           </div>}
 
