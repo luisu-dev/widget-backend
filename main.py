@@ -8908,7 +8908,7 @@ async def process_new_tenant_from_payment(
         # 5. Enviar emails de notificación
         # Email al cliente
         customer_email_body = f"""
-¡Bienvenido a ZIA!
+¡Bienvenido a AcidIA!
 
 Hola {full_name},
 
@@ -8928,22 +8928,22 @@ Próximos pasos:
 4. Configura tu WhatsApp en la configuración
 5. Personaliza el prompt base de tu asistente IA
 
-Plan contratado: {plan.capitalize()}
+Plan contratado: {get_plan_definition(canonical_plan)['name']}
 
-¡Gracias por confiar en ZIA!
+¡Gracias por confiar en AcidIA!
 
 Saludos,
-El equipo de ZIA
+El equipo de AcidIA
 """
 
         await send_email_notification(
             to_email=email,
-            subject="¡Bienvenido a ZIA! - Credenciales de acceso",
+            subject="¡Bienvenido a AcidIA! - Credenciales de acceso",
             body=customer_email_body
         )
 
         # Email a nosotros (administradores)
-        admin_email = "info@acidia.app"  # Cambiar por tu email
+        admin_email = ADMIN_EMAIL
         admin_email_body = f"""
 Nuevo cliente registrado en ZIA
 
