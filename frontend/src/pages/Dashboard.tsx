@@ -257,6 +257,7 @@ function Dashboard() {
       if (!res.ok) throw new Error('Sesión inválida');
       const data = await res.json();
       setProfile(data);
+      if (!data.onboarding_complete) { navigate('/onboarding', { replace: true }); return }
       const usageResponse = await fetch(`${API_BASE}/auth/usage`, { headers: { Authorization: `Bearer ${token}` } });
       if (usageResponse.ok) setUsage(await usageResponse.json());
     } catch (err) {
