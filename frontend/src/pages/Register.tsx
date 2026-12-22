@@ -10,7 +10,7 @@ interface RegisterForm {
   businessName: string
   whatsappNumber: string
   website: string
-  plan: 'starter' | 'addon-whatsapp' | 'addon-ecommerce' | 'modulo-meta' | 'paquete-web' | 'paquete-ecommerce' | 'web-basic' | 'web-premium' | 'web-ecommerce'
+  plan: 'starter_web' | 'ecommerce'
 }
 
 interface CartLineItem {
@@ -40,12 +40,12 @@ export default function Register() {
     businessName: '',
     whatsappNumber: '',
     website: '',
-    plan: 'starter'
+    plan: 'starter_web'
   })
 
   useEffect(() => {
     const planFromUrl = searchParams.get('plan')
-    const validPlans = ['starter', 'addon-whatsapp', 'addon-ecommerce', 'modulo-meta', 'paquete-web', 'paquete-ecommerce', 'web-basic', 'web-premium', 'web-ecommerce']
+    const validPlans = ['starter_web', 'ecommerce']
     if (planFromUrl && validPlans.includes(planFromUrl)) {
       setForm(prev => ({ ...prev, plan: planFromUrl as any }))
     }
@@ -110,13 +110,28 @@ export default function Register() {
     setForm(prev => ({ ...prev, [e.target.name]: e.target.value }))
   }
 
-  const plans = t('register.plans', { returnObjects: true }) as unknown as Array<{
+  const plans: Array<{
     id: RegisterForm['plan']
     name: string
     subtitle: string
     price: string
     features: string[]
-  }>
+  }> = [
+    {
+      id: 'starter_web',
+      name: 'Starter Web',
+      subtitle: 'Tu presencia digital con automatización.',
+      price: '$2,500 MXN / mes',
+      features: ['Setup único: $2,000 MXN', 'Sitio web de hasta 5 secciones', 'Catálogo interno de hasta 20 productos', 'Facebook e Instagram', '200 mensajes Utility de WhatsApp al mes', 'Google Calendar y pagos', '1 millón de tokens al mes']
+    },
+    {
+      id: 'ecommerce',
+      name: 'E-commerce',
+      subtitle: 'Operación comercial conectada.',
+      price: '$4,000 MXN / mes',
+      features: ['Setup único: $3,000 MXN', 'Todo lo incluido en Starter Web', 'Shopify y Mercado Libre', 'Carga de hasta 100 productos', 'Sincronización de inventario con Sheets', '300 mensajes Utility de WhatsApp al mes', '1 millón de tokens al mes']
+    }
+  ]
 
   return (
     <div
