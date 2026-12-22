@@ -3826,7 +3826,7 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
 
     async def event_generator():
         reservation = None
-        try
+        try:
             yield sse_event("ok", event="ping")
 
             text_lc = (input.message or "").lower()
