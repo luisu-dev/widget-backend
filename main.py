@@ -7889,6 +7889,24 @@ async def shopify_oauth_callback(
     return RedirectResponse(url=f"{frontend_url}/dashboard?shopify_connected=true&shop={shop_name}")
 
 
+@app.get("/v1/admin/shopify/status")
+async def shopify_status(current = Depends(require_feature("shopify"))):
+    """Devuelve únicamente el estado público de conexión, nunca credenciales."""
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = tenant.get("settings") or {}
+    connected = bool(
+        settings.get("shopify_domain")
+        and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token"))
+    )
+    return {
+        "connected": connected,
+        "domain": settings.get("shopify_domain") if connected else None,
+        "shop_name": settings.get("shopify_shop_name") if connected else None,
+    }
+
+
 @app.post("/v1/admin/shopify/connect")
 async def shopify_connect(body: dict, current = Depends(require_feature("shopify"))):
     """
