@@ -156,6 +156,7 @@ RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 if RESEND_API_KEY:
     resend.api_key = RESEND_API_KEY
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "info@acidia.app").strip()
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "").strip()
 
 # ← NUEVO: evita NameError en el webhook
 META_DRY_RUN = as_bool(os.getenv("META_DRY_RUN"), False)
@@ -165,7 +166,7 @@ META_SEEN_MAX = env_int("META_SEEN_MAX", 500)
 #stripe keys 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
+SITE_URL = os.getenv("SITE_URL", FRONTEND_BASE_URL).strip().rstrip("/")
 META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
 META_WHATSAPP_GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
 GRAPH = "https://graph.facebook.com/v20.0"
@@ -8448,15 +8449,14 @@ def normalize_website_url(raw: Optional[str]) -> Optional[str]:
 
 async def send_email_notification(to_email: str, subject: str, body: str):
     """Envía un email de notificación usando Resend"""
-    if not RESEND_API_KEY:
-        log.warning(f"[EMAIL] Resend no configurado. Email no enviado a: {to_email}")
+    if not RESEND_API_KEY or not RESEND_FROM_EMAIL:
+        log.warning(f"[EMAIL] Resend o RESEND_FROM_EMAIL no configurado. Email no enviado a: {to_email}")
         log.info(f"[EMAIL] Subject: {subject}")
-        log.info(f"[EMAIL] Body:\n{body}")
         return
 
     try:
         params = {
-            "from": "Acid IA <noreply@acidia.app>",
+            "from": RESEND_FROM_EMAIL,
             "to": [to_email],
             "subject": subject,
             "html": body.replace("\n", "<br>"),
@@ -8466,9 +8466,8 @@ async def send_email_notification(to_email: str, subject: str, body: str):
         log.info(f"[EMAIL] Enviado exitosamente a {to_email} - ID: {response.get('id')}")
     except Exception as e:
         log.error(f"[EMAIL] Error enviando a {to_email}: {e}")
-        # Log el contenido por si falla
+        # Nunca registrar el contenido: puede incluir contraseñas temporales o datos personales.
         log.info(f"[EMAIL] Subject: {subject}")
-        log.info(f"[EMAIL] Body:\n{body}")
 
 
 async def process_new_tenant_from_payment(
@@ -8653,6 +8652,7 @@ User ID: {user_id}
         log.error(f"Error procesando nuevo tenant: {e}")
         import traceback
         traceback.print_exc()
+        raise
 
 
 async def mark_pre_registration_payment_issue(
@@ -9223,14 +9223,17 @@ async def stripe_webhook(request: Request):
             log.info(f"Procesando nuevo tenant desde checkout: {business_slug} (reg: {registration_id})")
 
             # Procesar el nuevo tenant de forma asíncrona
-            asyncio.create_task(process_new_tenant_from_payment(
-                registration_id=registration_id,
-                business_slug=business_slug,
-                plan=plan,
-                stripe_session_id=sid,
-                stripe_customer_id=cust_id,
-                stripe_subscription_id=sub_id
-            ))
+            if data.get("payment_status") in {"paid", "no_payment_required"}:
+                await process_new_tenant_from_payment(
+                    registration_id=registration_id,
+                    business_slug=business_slug,
+                    plan=plan,
+                    stripe_session_id=sid,
+                    stripe_customer_id=cust_id,
+                    stripe_subscription_id=sub_id
+                )
+            else:
+                log.info(f"Checkout aún no pagado; esperando confirmación asíncrona: {sid}")
         else:
             # Checkout normal (no es un nuevo tenant)
             asyncio.create_task(store_event(tenant_slug, sid or "stripe", "stripe_checkout_completed",
