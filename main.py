@@ -3042,6 +3042,13 @@ async def meta_webhook_events(
                             author=from_raw, payload={"message_id": mid, "phone_number_id": phone_number_id},
                         ))
 
+                        ml_approval_reply = await handle_mercadolibre_approval_command(tenant_slug, from_raw, body_txt)
+                        if ml_approval_reply:
+                            add_message(sid, "assistant", ml_approval_reply)
+                            await meta_whatsapp_send_text(t, from_raw, ml_approval_reply)
+                            asyncio.create_task(log_message(tenant_slug, sid, "whatsapp_cloud", "out", ml_approval_reply, author="bot"))
+                            continue
+
                         if is_session_paused(sid):
                             log.info(f"[{rid}] WhatsApp Cloud bot pausado para {sid}")
                             continue
@@ -7106,6 +7113,14 @@ async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default=
     add_message(sid, "user", body_txt)
     asyncio.create_task(store_event(tenant or "public", sid, "wa_in", {"from": from_raw, "text": body_txt}))
     asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "in", body_txt, author=from_raw))
+
+    ml_approval_reply = await handle_mercadolibre_approval_command(tenant or "public", from_raw, body_txt)
+    if ml_approval_reply:
+        add_message(sid, "assistant", ml_approval_reply)
+        asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", ml_approval_reply, author="bot"))
+        twiml = MessagingResponse()
+        twiml.message(ml_approval_reply)
+        return Response(str(twiml), media_type="application/xml")
 
     if t and not tenant_bot_enabled(t):
         off_msg = ((t.get("settings") or {}).get("bot_off_message") or "El asistente está en pausa. Escríbenos directamente por WhatsApp al enlace habitual.")
