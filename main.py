@@ -9239,6 +9239,17 @@ async def stripe_webhook(request: Request):
             asyncio.create_task(store_event(tenant_slug, sid or "stripe", "stripe_checkout_completed",
                                             {"subscription": sub_id, "customer": cust_id}))
 
+    elif etype == "checkout.session.async_payment_succeeded":
+        metadata = data.get("metadata", {}) or {}
+        if metadata.get("is_new_tenant") == "true":
+            await process_new_tenant_from_payment(
+                registration_id=metadata.get("registration_id"),
+                business_slug=metadata.get("business_slug"),
+                plan=metadata.get("plan_key") or metadata.get("plan"),
+                stripe_session_id=data.get("id"),
+                stripe_customer_id=data.get("customer"),
+                stripe_subscription_id=data.get("subscription"),
+            )
     elif etype == "invoice.paid":
         asyncio.create_task(store_event(tenant_slug, "stripe", "stripe_invoice_paid",
                                         {"invoice": data.get("id")}))
