@@ -20,6 +20,8 @@ jobs:
       - name: Compile backend modules
         run: python -m compileall -q .
       - name: Import FastAPI application
+        env:
+          OPENAI_API_KEY: sk-test
         run: python -c "import main; print('FastAPI application import OK')"
       - name: Run backend tests
         run: python -m unittest discover -s tests -v
