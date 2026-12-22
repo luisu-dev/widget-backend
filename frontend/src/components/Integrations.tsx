@@ -94,12 +94,25 @@ export default function Integrations({ token, onConnectionChange }: Integrations
   // Tenants/brands for multi-brand integrations
   const [tenants, setTenants] = useState<any[]>([]);
 
+  // Stripe-managed catalog
+  const [catalogSource, setCatalogSource] = useState<'stripe' | 'shopify'>('stripe');
+  const [catalogAvailability, setCatalogAvailability] = useState({ stripe_available: false, shopify_available: false });
+  const [stripeProducts, setStripeProducts] = useState<any[]>([]);
+  const [stripeProductsLoading, setStripeProductsLoading] = useState(false);
+  const [catalogSaving, setCatalogSaving] = useState(false);
+  const [catalogFeedback, setCatalogFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [editingCatalogProduct, setEditingCatalogProduct] = useState<string | null>(null);
+  const [showCatalogForm, setShowCatalogForm] = useState(false);
+  const [catalogProductForm, setCatalogProductForm] = useState({ name: '', description: '', amount: '', currency: 'mxn', image: '' });
+
+
   useEffect(() => {
     fetchWhatsAppStatus();
     fetchTenants();
     fetchConnectedPagesCount();
     fetchGoogleCalendarSettings();
     fetchShopifyStatus();
+    fetchCatalogSource();
   }, []);
 
   useEffect(() => {
@@ -291,6 +304,119 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       setShopifyFeedback({ type: 'error', text: err.message });
     } finally {
       setShopifyProductsLoading(false);
+    }
+  };
+
+
+  const fetchCatalogSource = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/source`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cargar la fuente del catálogo');
+      setCatalogAvailability({ stripe_available: Boolean(data.stripe_available), shopify_available: Boolean(data.shopify_available) });
+      setCatalogSource(data.source === 'shopify' ? 'shopify' : 'stripe');
+      if (data.stripe_available) fetchStripeCatalog();
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    }
+  };
+
+  const fetchStripeCatalog = async () => {
+    setStripeProductsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/products`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cargar el catálogo de Stripe');
+      setStripeProducts(data.products || []);
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setStripeProductsLoading(false);
+    }
+  };
+
+  const handleCatalogSourceChange = async (source: 'stripe' | 'shopify') => {
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/source`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ source })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cambiar la fuente');
+      setCatalogSource(source);
+      setCatalogFeedback({ type: 'success', text: t('integrations.catalog_source_saved') });
+      onConnectionChange();
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
+    }
+  };
+
+  const resetCatalogForm = () => {
+    setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' });
+    setEditingCatalogProduct(null);
+    setShowCatalogForm(false);
+  };
+
+  const startEditCatalogProduct = (product: any) => {
+    setCatalogProductForm({
+      name: product.name || '',
+      description: product.description || '',
+      amount: product.amount == null ? '' : String(product.amount),
+      currency: (product.currency || 'MXN').toLowerCase(),
+      image: product.image || ''
+    });
+    setEditingCatalogProduct(product.id);
+    setShowCatalogForm(true);
+  };
+
+  const handleSaveCatalogProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const editing = Boolean(editingCatalogProduct);
+      const endpoint = editing
+        ? `${API_BASE}/v1/admin/catalog/products/${encodeURIComponent(editingCatalogProduct!)}`
+        : `${API_BASE}/v1/admin/catalog/products`;
+      const res = await fetch(endpoint, {
+        method: editing ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ ...catalogProductForm, amount: Number(catalogProductForm.amount) })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo guardar el producto');
+      await fetchStripeCatalog();
+      resetCatalogForm();
+      setCatalogFeedback({ type: 'success', text: t(editing ? 'integrations.catalog_product_updated' : 'integrations.catalog_product_created') });
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
+    }
+  };
+
+  const handleArchiveCatalogProduct = async (product: any) => {
+    if (!confirm(t('integrations.catalog_archive_confirm', { name: product.name }))) return;
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/products/${encodeURIComponent(product.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo archivar el producto');
+      await fetchStripeCatalog();
+      setCatalogFeedback({ type: 'success', text: t('integrations.catalog_product_archived') });
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
     }
   };
 
@@ -1188,55 +1314,102 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
             <div className="border-t border-white/10"></div>
 
-            {/* Catálogo - Multi-brand */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-medium text-white">{t('integrations.product_catalog')}</h4>
-              <p className="text-xs text-gray-400 mb-3">
-                {t('integrations.catalog_desc')}
-              </p>
-
-              {/* Lista de marcas con catálogo */}
-              <div className="space-y-3">
-                {tenants.length > 0 ? (
-                  tenants.map((tenant) => (
-                    <div
-                      key={`catalog-${tenant.slug}`}
-                      className="p-3 rounded-lg bg-white/5 border border-white/10 space-y-2"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="text-white text-sm font-medium">{tenant.name}</div>
-                        {tenant.catalog_url && (
-                          <span className="text-xs text-green-400">{t('integrations.configured')}</span>
-                        )}
-                      </div>
-                      <input
-                        type="url"
-                        defaultValue={tenant.catalog_url || ''}
-                        placeholder={`https://${tenant.slug}.com/catalog.json`}
-                        className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#04d9b5]"
-                        onBlur={async (e) => {
-                          const url = e.target.value.trim();
-                          if (url) {
-                            // TODO: Implementar guardado del catalog_url
-                            console.log(`Guardar catálogo para ${tenant.slug}:`, url);
-                          }
-                        }}
-                      />
-                    </div>
-                  ))
-                ) : (
-                  <div className="text-xs text-gray-500 text-center py-2">
-                    {t('integrations.no_brands')}
-                  </div>
-                )}
+            {/* Catálogo de productos: Stripe o Shopify */}
+            <div className="space-y-4">
+              <div>
+                <h4 className="text-sm font-medium text-white">{t('integrations.product_catalog')}</h4>
+                <p className="text-xs text-gray-400 mt-1">{t('integrations.catalog_desc')}</p>
               </div>
 
-              <p className="text-xs text-gray-500">
-                {t('integrations.catalog_help')}{' '}
-                <a href="#" className="text-[#04d9b5] hover:underline">
-                  {t('integrations.contact_support')}
-                </a>
-              </p>
+              {catalogFeedback && (
+                <div className={`p-3 rounded-lg text-xs ${catalogFeedback.type === 'success' ? 'bg-green-500/10 border border-green-500/30 text-green-300' : 'bg-red-500/10 border border-red-500/30 text-red-300'}`}>
+                  {catalogFeedback.text}
+                </div>
+              )}
+
+              {catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
+                <label className="block space-y-2">
+                  <span className="text-xs text-gray-300">{t('integrations.catalog_source')}</span>
+                  <select
+                    value={catalogSource}
+                    onChange={(e) => handleCatalogSourceChange(e.target.value as 'stripe' | 'shopify')}
+                    disabled={catalogSaving}
+                    className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:ring-1 focus:ring-[#04d9b5]"
+                  >
+                    <option value="stripe" className="bg-gray-900">Stripe — {t('integrations.internal_catalog')}</option>
+                    <option value="shopify" className="bg-gray-900">Shopify — {t('integrations.shopify_catalog')}</option>
+                  </select>
+                  <span className="text-xs text-gray-500">{t('integrations.catalog_source_hint')}</span>
+                </label>
+              ) : (
+                <p className="text-xs text-gray-400">
+                  {catalogAvailability.stripe_available
+                    ? t('integrations.catalog_using_stripe')
+                    : catalogAvailability.shopify_available
+                      ? t('integrations.catalog_using_shopify')
+                      : t('integrations.catalog_connect_hint')}
+                </p>
+              )}
+
+              {catalogAvailability.stripe_available && (
+                <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h5 className="text-sm font-medium text-white">{t('integrations.internal_catalog')}</h5>
+                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: 20 })}</p>
+                    </div>
+                    <button
+                      onClick={() => { setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' }); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
+                      disabled={stripeProducts.length >= 20 || catalogSaving}
+                      className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40"
+                    >
+                      + {t('integrations.add_product')}
+                    </button>
+                  </div>
+
+                  {showCatalogForm && (
+                    <form onSubmit={handleSaveCatalogProduct} className="space-y-3 rounded-lg border border-white/10 bg-black/20 p-3">
+                      <h6 className="text-xs font-semibold text-white">{t(editingCatalogProduct ? 'integrations.edit_product' : 'integrations.new_product')}</h6>
+                      <input required value={catalogProductForm.name} onChange={(e) => setCatalogProductForm(p => ({ ...p, name: e.target.value }))} placeholder={t('integrations.product_name')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <textarea value={catalogProductForm.description} onChange={(e) => setCatalogProductForm(p => ({ ...p, description: e.target.value }))} placeholder={t('integrations.product_description')} rows={3} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <div className="grid grid-cols-2 gap-2">
+                        <input required type="number" min="0.01" step="0.01" value={catalogProductForm.amount} onChange={(e) => setCatalogProductForm(p => ({ ...p, amount: e.target.value }))} placeholder={t('integrations.product_price')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                        <select value={catalogProductForm.currency} onChange={(e) => setCatalogProductForm(p => ({ ...p, currency: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs">
+                          <option value="mxn" className="bg-gray-900">MXN</option>
+                          <option value="usd" className="bg-gray-900">USD</option>
+                          <option value="eur" className="bg-gray-900">EUR</option>
+                        </select>
+                      </div>
+                      <input type="url" value={catalogProductForm.image} onChange={(e) => setCatalogProductForm(p => ({ ...p, image: e.target.value }))} placeholder={t('integrations.product_image_url')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <div className="flex justify-end gap-2">
+                        <button type="button" onClick={resetCatalogForm} className="px-3 py-2 text-xs text-gray-400">{t('integrations.cancel')}</button>
+                        <button type="submit" disabled={catalogSaving} className="px-3 py-2 rounded-lg bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] text-xs disabled:opacity-50">{catalogSaving ? t('integrations.saving') : t('integrations.save_product')}</button>
+                      </div>
+                    </form>
+                  )}
+
+                  {stripeProductsLoading ? (
+                    <p className="text-xs text-gray-500">{t('integrations.loading_catalog')}</p>
+                  ) : stripeProducts.length ? (
+                    <div className="space-y-2">
+                      {stripeProducts.map((product) => (
+                        <div key={product.id} className="flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                          {product.image ? <img src={product.image} alt="" className="h-12 w-12 rounded-md object-cover bg-white/5" /> : <div className="h-12 w-12 rounded-md bg-white/5 flex items-center justify-center text-gray-600 text-xs">—</div>}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-white truncate">{product.name}</p>
+                            <p className="text-xs text-[#04d9b5] mt-1">{product.price_display}</p>
+                          </div>
+                          <button onClick={() => startEditCatalogProduct(product)} disabled={catalogSaving} className="text-xs text-gray-300 hover:text-white">{t('integrations.edit')}</button>
+                          <button onClick={() => handleArchiveCatalogProduct(product)} disabled={catalogSaving} className="text-xs text-red-400 hover:text-red-300">{t('integrations.archive')}</button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-gray-500">{t('integrations.catalog_empty')}</p>
+                  )}
+                </div>
+              )}
+            </div>
             </div>
           </div>
         )}
