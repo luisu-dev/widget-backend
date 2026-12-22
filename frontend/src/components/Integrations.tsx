@@ -93,6 +93,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   const [shopifyFeedback, setShopifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [shopifyProducts, setShopifyProducts] = useState<any[]>([]);
   const [shopifyProductsLoading, setShopifyProductsLoading] = useState(false);
+  const [shopifyExpanded, setShopifyExpanded] = useState(false);
   const [mercadoLibreStatus, setMercadoLibreStatus] = useState<any>(null);
   const [mercadoLibreQuestions, setMercadoLibreQuestions] = useState<any[]>([]);
   const [mercadoLibreDrafts, setMercadoLibreDrafts] = useState<Record<string, string>>({});
@@ -1532,7 +1533,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       {/* ── Shopify: solo E-commerce ── */}
       {canUseEcommerce && <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
         <button
-          onClick={() => toggleSection('shopify')}
+          onClick={() => setShopifyExpanded(prev => !prev)}
           className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
         >
           <div className="flex items-center space-x-4">
@@ -1546,7 +1547,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
               ? <span className="text-xs text-green-400">● {t('integrations.connected')}</span>
               : <span className="text-xs text-gray-500">{t('integrations.not_connected')}</span>}
             <svg
-              className={`w-4 h-4 text-[#04d9b5] transition-transform ${activeSection === 'shopify' ? 'rotate-180' : ''}`}
+              className={`w-4 h-4 text-[#04d9b5] transition-transform ${shopifyExpanded ? 'rotate-180' : ''}`}
               fill="none" viewBox="0 0 24 24" stroke="currentColor"
             >
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
