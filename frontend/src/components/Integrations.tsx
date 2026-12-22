@@ -1666,7 +1666,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
             )}
           </div>
         )}
-      </div>
+      </div>}
           </div>
         )}
       </div>
