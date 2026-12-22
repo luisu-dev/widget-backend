@@ -146,6 +146,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
     if (!shopifyConnected) return;
 
     fetchShopifyStatus();
+    fetchCatalogSource();
     setShopifyFeedback({ type: 'success', text: t('integrations.shopify_connected_success', { shop: shopName ? ` "${shopName}"` : '' }) });
 
     params.delete('shopify_connected');
@@ -1400,53 +1401,6 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                 </div>
               )}
             </div>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Web */}
-      <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
-        <button
-          onClick={() => toggleSection('web')}
-          className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
-        >
-          <div className="flex items-center space-x-4">
-            <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
-              {t('integrations.web_pages')}
-            </h3>
-            <span className="text-xs text-gray-400">{t('integrations.web_subtitle')}</span>
-          </div>
-          <div className="flex items-center space-x-3">
-            <span className="text-xs text-green-400">{t('integrations.one_site')}</span>
-            <svg
-              className={`w-4 h-4 text-[#04d9b5] transition-transform ${activeSection === 'web' ? 'rotate-180' : ''}`}
-              fill="none"
-              viewBox="0 0 24 24"
-              stroke="currentColor"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
-            </svg>
-          </div>
-        </button>
-
-        {activeSection === 'web' && (
-          <div className="px-6 py-4 border-t border-white/10 bg-black/20 space-y-4">
-            <p className="text-gray-300 text-xs">
-              {t('integrations.web_desc')}
-            </p>
-            <div className="space-y-2">
-              <div className="flex items-center justify-between p-3 rounded-lg bg-white/5 border border-white/10">
-                <span className="text-white text-sm">acidia.app</span>
-                <button className="text-red-400 hover:text-red-300 text-xs">{t('integrations.delete')}</button>
-              </div>
-            </div>
-            <button className="px-4 py-2 rounded-lg bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition text-sm">
-              {t('integrations.add_website')}
-            </button>
-          </div>
-        )}
-      </div>
 
       {/* ── Shopify ── */}
       <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
@@ -1586,6 +1540,54 @@ export default function Integrations({ token, onConnectionChange }: Integrations
           </div>
         )}
       </div>
+          </div>
+        )}
+      </div>
+
+      {/* Web */}
+      <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
+        <button
+          onClick={() => toggleSection('web')}
+          className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
+        >
+          <div className="flex items-center space-x-4">
+            <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
+              {t('integrations.web_pages')}
+            </h3>
+            <span className="text-xs text-gray-400">{t('integrations.web_subtitle')}</span>
+          </div>
+          <div className="flex items-center space-x-3">
+            <span className="text-xs text-green-400">{t('integrations.one_site')}</span>
+            <svg
+              className={`w-4 h-4 text-[#04d9b5] transition-transform ${activeSection === 'web' ? 'rotate-180' : ''}`}
+              fill="none"
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 4v16m8-8H4" />
+            </svg>
+          </div>
+        </button>
+
+        {activeSection === 'web' && (
+          <div className="px-6 py-4 border-t border-white/10 bg-black/20 space-y-4">
+            <p className="text-gray-300 text-xs">
+              {t('integrations.web_desc')}
+            </p>
+            <div className="space-y-2">
+              <div className="flex items-center justify-between p-3 rounded-lg bg-white/5 border border-white/10">
+                <span className="text-white text-sm">acidia.app</span>
+                <button className="text-red-400 hover:text-red-300 text-xs">{t('integrations.delete')}</button>
+              </div>
+            </div>
+            <button className="px-4 py-2 rounded-lg bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition text-sm">
+              {t('integrations.add_website')}
+            </button>
+          </div>
+        )}
+      </div>
+
+
     </div>
   );
 }
