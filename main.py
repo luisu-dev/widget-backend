@@ -333,6 +333,27 @@ async def require_user(request: Request) -> dict:
     request.state.user = user
     return user
 
+
+
+async def require_feature(feature: str):
+    """Authorize a tenant feature from its assigned plan; unknown plans fail closed."""
+    async def _check(current: dict = Depends(require_user)):
+        tenant = await fetch_tenant(current["tenant_slug"])
+        if not tenant:
+            raise HTTPException(404, "Tenant no encontrado")
+        settings = tenant.get("settings") or {}
+        plan_key = settings.get("plan_key") or "starter_web"
+        from plan_entitlements import has_feature
+        if not has_feature(plan_key, feature):
+            raise HTTPException(403, {
+                "code": "plan_feature_not_included",
+                "feature": feature,
+                "plan": plan_key,
+                "message": "Esta función no está incluida en tu paquete. Contacta a AcidIA para actualizar tu plan."
+            })
+        return current
+    return _check
+
 # ── Network helpers ────────────────────────────────────────────────────
 def get_client_ip(request: Request) -> str:
     if PROXY_IP_HEADER and PROXY_IP_HEADER in request.headers:
@@ -4097,6 +4118,8 @@ async def auth_me(current = Depends(require_user)):
             "role": current.get("role"),
         },
         "tenant": sanitize_public_data(tenant),
+        "plan": (tenant or {}).get("settings", {}).get("plan_key", "starter_web"),
+        "plan_origin": (tenant or {}).get("settings", {}).get("signup_source"),
     }
 
 
@@ -7397,7 +7420,7 @@ async def _pop_shopify_state(state: str) -> tuple[str, float] | None:
     return None
 
 @app.get("/v1/admin/shopify/oauth/start")
-async def shopify_oauth_start(shop: str = Query(...), current = Depends(require_user)):
+async def shopify_oauth_start(shop: str = Query(...), current = Depends(require_feature("shopify"))):
     """Inicia el flujo OAuth de Shopify. Devuelve la URL de autorización."""
     if not SHOPIFY_CLIENT_ID:
         raise HTTPException(500, "SHOPIFY_CLIENT_ID no configurado en el servidor.")
@@ -7458,6 +7481,11 @@ async def shopify_oauth_callback(
     if not entry:
         raise HTTPException(400, "State inválido o expirado. Intenta de nuevo.")
     tenant_slug, issued_at = entry
+    callback_tenant = await fetch_tenant(tenant_slug)
+    callback_settings = (callback_tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not callback_tenant or not has_feature(callback_settings.get("plan_key") or "starter_web", "shopify"):
+        raise HTTPException(403, "Shopify no está incluido en el paquete de este tenant.")
     if time.time() - issued_at > 600:
         raise HTTPException(400, "State expirado. Intenta de nuevo.")
 
@@ -7512,7 +7540,7 @@ async def shopify_oauth_callback(
 
 
 @app.post("/v1/admin/shopify/connect")
-async def shopify_connect(body: dict, current = Depends(require_user)):
+async def shopify_connect(body: dict, current = Depends(require_feature("shopify"))):
     """
     Guarda y valida las credenciales de Shopify.
     Soporta Admin token (shopify_admin_token) o Storefront token (shopify_storefront_token).
@@ -7590,7 +7618,7 @@ async def shopify_connect(body: dict, current = Depends(require_user)):
 
 
 @app.delete("/v1/admin/shopify/disconnect")
-async def shopify_disconnect(current = Depends(require_user)):
+async def shopify_disconnect(current = Depends(require_feature("shopify"))):
     """Desconecta la integración de Shopify."""
     tenant_slug = current["tenant_slug"]
     CATALOG_CACHE.pop(tenant_slug, None)
@@ -7604,7 +7632,7 @@ async def shopify_disconnect(current = Depends(require_user)):
 
 
 @app.get("/v1/admin/shopify/products")
-async def shopify_list_products(current = Depends(require_user)):
+async def shopify_list_products(current = Depends(require_feature("shopify"))):
     """Retorna los productos de Shopify para previsualizar la conexión."""
     tenant_slug = current["tenant_slug"]
     t = await fetch_tenant(tenant_slug)
@@ -7636,7 +7664,12 @@ async def _get_current_stripe_catalog_context(current: dict):
     acct = _tenant_stripe_acct(tenant)
     if not acct:
         raise HTTPException(409, "Conecta Stripe antes de administrar tu catálogo.")
-    return tenant, acct
+    from plan_entitlements import get_limit
+    plan_key = (tenant.get("settings") or {}).get("plan_key") or "starter_web"
+    product_limit = get_limit(plan_key, "catalog_products")
+    if product_limit <= 0:
+        raise HTTPException(403, "El catálogo no está incluido en tu paquete.")
+    return tenant, acct, product_limit
 
 
 def _stripe_catalog_product_payload(product, acct: str) -> dict:
@@ -7670,13 +7703,13 @@ def _stripe_catalog_active_products(acct: str):
 
 @app.get("/v1/admin/catalog/products")
 async def stripe_catalog_list(current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, product_limit = await _get_current_stripe_catalog_context(current)
     try:
         products = _stripe_catalog_active_products(acct)
         return {
             "products": [_stripe_catalog_product_payload(p, acct) for p in products],
             "total": len(products),
-            "limit": STRIPE_CATALOG_MAX_PRODUCTS,
+            "limit": product_limit,
             "source": "stripe",
         }
     except Exception as e:
@@ -7705,8 +7738,8 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
         raise HTTPException(400, "La imagen debe ser una URL HTTP o HTTPS.")
     try:
         active_products = _stripe_catalog_active_products(acct)
-        if len(active_products) >= STRIPE_CATALOG_MAX_PRODUCTS:
-            raise HTTPException(409, f"El catálogo admite hasta {STRIPE_CATALOG_MAX_PRODUCTS} productos activos.")
+        if len(active_products) >= product_limit:
+            raise HTTPException(409, f"Tu paquete admite hasta {product_limit} productos activos.")
         product_args = {"name": name, "description": description, "metadata": {"acidia_managed": "true", "tenant_slug": tenant["slug"]}, "stripe_account": acct}
         if image:
             product_args["images"] = [image]
@@ -7719,7 +7752,7 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
         )
         product = stripe.Product.modify(product.id, default_price=price.id, stripe_account=acct)
         CATALOG_CACHE.pop(tenant["slug"], None)
-        return {"product": _stripe_catalog_product_payload(product, acct), "total": len(active_products) + 1, "limit": STRIPE_CATALOG_MAX_PRODUCTS}
+        return {"product": _stripe_catalog_product_payload(product, acct), "total": len(active_products) + 1, "limit": product_limit}
     except HTTPException:
         raise
     except Exception as e:
