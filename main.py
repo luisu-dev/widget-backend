@@ -8172,30 +8172,40 @@ async def handle_mercadolibre_approval_command(tenant_slug: str, from_number: st
         return "Este número no está autorizado para aprobar respuestas de Mercado Libre."
     action = match.group(1).upper()
     pending_id = int(match.group(2))
-    async with db_engine.connect() as conn:
-        row = (await conn.execute(text("""
-            SELECT id, question_id, draft_text, status
-            FROM mercadolibre_pending_answers
-            WHERE id = :id AND tenant_slug = :tenant
-        """), {"id": pending_id, "tenant": tenant_slug})).first()
-    if not row:
-        return "No encontré esa solicitud de respuesta."
-    if row.status != "pending":
-        return f"Esta solicitud ya fue procesada ({row.status})."
     if action == "RECHAZAR":
         async with db_engine.begin() as conn:
-            await conn.execute(text("""
+            result = await conn.execute(text("""
                 UPDATE mercadolibre_pending_answers
                 SET status = 'rejected'
                 WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+                RETURNING id
             """), {"id": pending_id, "tenant": tenant_slug})
-        return f"Respuesta {pending_id} rechazada. No se publicó en Mercado Libre."
-    await _publish_mercadolibre_answer(tenant_slug, int(row.question_id), str(row.draft_text))
+        return f"Respuesta {pending_id} rechazada. No se publicó en Mercado Libre." if result.fetchone() else "Esta solicitud ya fue procesada."
+
+    async with db_engine.begin() as conn:
+        row = (await conn.execute(text("""
+            UPDATE mercadolibre_pending_answers
+            SET status = 'processing'
+            WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+            RETURNING question_id, draft_text
+        """), {"id": pending_id, "tenant": tenant_slug})).first()
+    if not row:
+        return "Esta solicitud ya fue procesada o no existe."
+    try:
+        await _publish_mercadolibre_answer(tenant_slug, int(row.question_id), str(row.draft_text))
+    except Exception:
+        async with db_engine.begin() as conn:
+            await conn.execute(text("""
+                UPDATE mercadolibre_pending_answers
+                SET status = 'pending'
+                WHERE id = :id AND tenant_slug = :tenant AND status = 'processing'
+            """), {"id": pending_id, "tenant": tenant_slug})
+        raise
     async with db_engine.begin() as conn:
         await conn.execute(text("""
             UPDATE mercadolibre_pending_answers
             SET status = 'approved', approved_at = NOW()
-            WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+            WHERE id = :id AND tenant_slug = :tenant AND status = 'processing'
         """), {"id": pending_id, "tenant": tenant_slug})
     return f"Respuesta {pending_id} publicada correctamente en Mercado Libre."
 
@@ -8248,12 +8258,6 @@ async def mercadolibre_create_draft(body: MercadoLibreDraftIn, current=Depends(r
     )
     await twilio_send_whatsapp(current["tenant_slug"], str(target_phone), approval_message, category="utility")
     return {"ok": True, "pending_answer_id": row.id, "draft_text": draft_text, "sent_to": target_phone}
-
-
-@app.post("/v1/admin/mercadolibre/answer")
-async def mercadolibre_answer(body: MercadoLibreAnswerIn, current=Depends(require_feature("mercadolibre"))):
-    answer = await _publish_mercadolibre_answer(current["tenant_slug"], body.question_id, body.text.strip())
-    return {"ok": True, "answer": answer}
 
 
 # ── Catálogo interno administrado por AcidIA (Stripe Connect) ──────────
