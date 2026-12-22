@@ -163,14 +163,24 @@
         "name": "Agente Acid",
         "subtitle": "Web starter con IA",
         "price": "$500 MXN/mes",
-        "features": ["Agente Acid embebible en tu sitio web", "FAQs con tono de marca", "Calificación de leads (nombre, contacto, presupuesto)", "Redirecciones a WhatsApp o URLs"]
+        "features": [
+          "Agente Acid embebible en tu sitio web",
+          "FAQs con tono de marca",
+          "Calificación de leads (nombre, contacto, presupuesto)",
+          "Redirecciones a WhatsApp o URLs"
+        ]
       },
       {
         "id": "addon-whatsapp",
         "name": "Add-on WhatsApp",
         "subtitle": "200 mensajes/mes incluidos",
         "price": "$500 MXN/mes · +$6.25 USD renta núm.",
-        "features": ["200 mensajes incluidos dentro de la ventana de servicio", "Leads calificados y links de compra por WhatsApp", "Intención de compra y cierre de venta", "Renta de número: $6.25 USD/mes a cargo del cliente"]
+        "features": [
+          "200 mensajes incluidos dentro de la ventana de servicio",
+          "Leads calificados y links de compra por WhatsApp",
+          "Intención de compra y cierre de venta",
+          "Renta de número: $6.25 USD/mes a cargo del cliente"
+        ]
       }
     ]
   },
@@ -179,9 +189,19 @@
     "subtitle": "Tu pago se procesó exitosamente y tu cuenta fue creada.",
     "email_title": "Revisa tu correo electrónico",
     "email_intro": "Te hemos enviado un email con:",
-    "email_items": ["Tus credenciales de acceso", "URL de inicio de sesión", "Instrucciones de configuración"],
+    "email_items": [
+      "Tus credenciales de acceso",
+      "URL de inicio de sesión",
+      "Instrucciones de configuración"
+    ],
     "next_steps": "Próximos pasos",
-    "steps": ["Inicia sesión con las credenciales de tu email", "Conecta tu página de Facebook / Instagram", "Configura tu número de WhatsApp (si aplica)", "Personaliza el comportamiento de tu asistente IA", "¡Comienza a automatizar tus conversaciones!"],
+    "steps": [
+      "Inicia sesión con las credenciales de tu email",
+      "Conecta tu página de Facebook / Instagram",
+      "Configura tu número de WhatsApp (si aplica)",
+      "Personaliza el comportamiento de tu asistente IA",
+      "¡Comienza a automatizar tus conversaciones!"
+    ],
     "login_now": "Iniciar sesión ahora",
     "redirect_prefix": "Redirección automática en",
     "redirect_suffix": "segundos",
@@ -312,7 +332,7 @@
     "twilio_from_number": "WhatsApp From Number *",
     "twilio_from_hint": "Para Sandbox: whatsapp:+14155238886 • Para número real: tu número de Twilio",
     "cancel": "Cancelar",
-    "saving": "Guardando...",
+    "saving": "Guardando…",
     "save_config": "Guardar Configuración",
     "whatsapp_request_title": "Solicitud de Activación de WhatsApp",
     "business_name": "Nombre del Negocio *",
@@ -362,7 +382,7 @@
     "mercado_desc": "Integración con tu tienda de Mercado Libre",
     "shopify_desc": "Conecta tu tienda de Shopify",
     "product_catalog": "Catálogo de Productos",
-    "catalog_desc": "Configura el catálogo de productos para cada marca (formato JSON).",
+    "catalog_desc": "Administra hasta 20 productos directamente en Stripe o utiliza el catálogo sincronizado de Shopify.",
     "configured": "Configurado",
     "catalog_help": "¿No sabes cómo crear tu catálogo?",
     "contact_support": "Contacta con soporte",
@@ -412,7 +432,32 @@
       "notes": "Notas adicionales",
       "date": "Fecha de la cita",
       "time": "Hora de la cita"
-    }
+    },
+    "catalog_source": "Fuente que utilizará el asistente",
+    "internal_catalog": "Catálogo interno",
+    "shopify_catalog": "Catálogo Shopify",
+    "catalog_source_hint": "El asistente consultará únicamente la fuente seleccionada.",
+    "catalog_using_stripe": "El asistente está utilizando el catálogo interno de Stripe.",
+    "catalog_using_shopify": "El asistente está utilizando el catálogo de Shopify.",
+    "catalog_connect_hint": "Conecta Stripe o Shopify para habilitar un catálogo de productos.",
+    "catalog_limit": "{{count}} de {{max}} productos activos",
+    "add_product": "Agregar producto",
+    "edit_product": "Editar producto",
+    "new_product": "Nuevo producto",
+    "product_name": "Nombre del producto",
+    "product_description": "Descripción",
+    "product_price": "Precio",
+    "product_image_url": "URL de imagen (opcional)",
+    "save_product": "Guardar producto",
+    "loading_catalog": "Cargando productos de Stripe…",
+    "edit": "Editar",
+    "archive": "Archivar",
+    "catalog_empty": "Aún no hay productos. Agrega el primero para comenzar.",
+    "catalog_source_saved": "Fuente del catálogo actualizada.",
+    "catalog_product_created": "Producto creado directamente en Stripe.",
+    "catalog_product_updated": "Producto actualizado en Stripe.",
+    "catalog_product_archived": "Producto archivado en Stripe.",
+    "catalog_archive_confirm": "¿Archivar «{{name}}»? Dejará de aparecer en el catálogo del asistente."
   },
   "facebook": {
     "title": "Conexión con Facebook",
