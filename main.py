@@ -2199,6 +2199,11 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
     shopify_available = bool(s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
     stripe_available = bool(_tenant_stripe_acct(t))
     selected_source = str(s.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
+    # Si la fuente guardada se desconectó, utiliza la única fuente que siga disponible.
+    if selected_source == "shopify" and not shopify_available and stripe_available:
+        selected_source = "stripe"
+    elif selected_source == "stripe" and not stripe_available and shopify_available:
+        selected_source = "shopify"
 
     try:
         if selected_source == "shopify":
@@ -7797,7 +7802,11 @@ async def stripe_catalog_get_source(current=Depends(require_user)):
     settings = tenant.get("settings") or {}
     shopify_available = bool(settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
     stripe_available = bool(_tenant_stripe_acct(tenant))
-    source = settings.get("catalog_source") or ("shopify" if shopify_available else "stripe")
+    source = str(settings.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
+    if source == "shopify" and not shopify_available and stripe_available:
+        source = "stripe"
+    elif source == "stripe" and not stripe_available and shopify_available:
+        source = "shopify"
     return {"source": source, "stripe_available": stripe_available, "shopify_available": shopify_available}
 
 
