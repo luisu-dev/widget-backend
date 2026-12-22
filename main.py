@@ -7821,6 +7821,10 @@ async def stripe_catalog_set_source(body: dict, current=Depends(require_user)):
     if source not in ("stripe", "shopify"):
         raise HTTPException(400, "La fuente debe ser stripe o shopify.")
     settings = tenant.get("settings") or {}
+    if source == "shopify":
+        from plan_entitlements import has_feature
+        if not has_feature(settings.get("plan_key") or "starter_web", "shopify"):
+            raise HTTPException(403, "Shopify no está incluido en tu paquete.")
     if source == "stripe" and not _tenant_stripe_acct(tenant):
         raise HTTPException(409, "Conecta Stripe antes de seleccionar este catálogo.")
     if source == "shopify" and not (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token"))):
@@ -7836,9 +7840,13 @@ async def stripe_catalog_get_source(current=Depends(require_user)):
     if not tenant:
         raise HTTPException(404, "Tenant no encontrado")
     settings = tenant.get("settings") or {}
-    shopify_available = bool(settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
+    from plan_entitlements import has_feature
+    shopify_entitled = has_feature(settings.get("plan_key") or "starter_web", "shopify")
+    shopify_available = bool(shopify_entitled and settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
     stripe_available = bool(_tenant_stripe_acct(tenant))
     source = str(settings.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
+    if source == "shopify" and not shopify_entitled:
+        source = "stripe"
     if source == "shopify" and not shopify_available and stripe_available:
         source = "stripe"
     elif source == "stripe" and not stripe_available and shopify_available:
