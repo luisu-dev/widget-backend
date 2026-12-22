@@ -1669,7 +1669,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       </div>
           </div>
         )}
-      </div>}
+      </div>
 
       {/* Web */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
