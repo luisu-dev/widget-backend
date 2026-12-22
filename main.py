@@ -8324,6 +8324,8 @@ async def process_new_tenant_from_payment(
             )
             user_row = result.fetchone()
             user_id = user_row[0] if user_row else None
+            if not user_id:
+                raise ValueError("El correo ya tiene una cuenta; no se puede completar el alta de forma segura.")
 
             # 4. Actualizar pre-registro como completado
             await conn.execute(
@@ -8780,10 +8782,10 @@ async def create_user_manual(body: UserCreateIn, request: Request):
     _backend_url = os.getenv("BACKEND_URL", "https://widget-backend-1-pip5.onrender.com").rstrip("/")
     widget_snippet = f'&lt;script src="{_backend_url}/widget/loader.js" data-tenant="{tenant_slug}"&gt;&lt;/script&gt;'
     user_email_body = f"""
-    <h2>Bienvenido a Acid IA</h2>
+    <h2>Bienvenido a AcidIA</h2>
     <p>Tu cuenta ha sido creada exitosamente. Aquí están tus credenciales de acceso:</p>
     <p><strong>Email:</strong> {email}</p>
-    <p><strong>Contraseña:</strong> {password}</p>
+    <p><strong>Contraseña temporal:</strong> {temp_password}</p>
     <p><strong>Tenant:</strong> {tenant_slug}</p>
     <br>
     <p>Puedes iniciar sesión en: <a href="{login_url}">{login_url}</a></p>
@@ -8794,7 +8796,8 @@ async def create_user_manual(body: UserCreateIn, request: Request):
       {widget_snippet}
     </div>
     <br>
-    <p>Te recomendamos cambiar tu contraseña después de iniciar sesión por primera vez.</p>
+    <p><strong>Por seguridad, deberás cambiar esta contraseña antes de acceder a Acid Dash.</strong></p>
+    <p>Paquete asignado: {get_plan_definition(canonical_plan)['name']}</p>
     <p>Saludos,<br>El equipo de Acid IA</p>
     """
     
