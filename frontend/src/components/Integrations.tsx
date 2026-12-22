@@ -8,6 +8,7 @@ import { API_BASE } from '../config'
 interface IntegrationsProps {
   token: string;
   onConnectionChange: () => void;
+  planKey?: string;
 }
 
 type CalendarFieldKey =
@@ -41,7 +42,9 @@ interface GoogleCalendarItem {
   time_zone?: string;
 }
 
-export default function Integrations({ token, onConnectionChange }: IntegrationsProps) {
+export default function Integrations({ token, onConnectionChange, planKey = 'starter_web' }: IntegrationsProps) {
+  const canUseEcommerce = planKey === 'ecommerce';
+  const maxCatalogProducts = canUseEcommerce ? 100 : 20;
   const { t } = useTranslation();
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
@@ -1292,7 +1295,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
             <div className="border-t border-white/10"></div>
 
             {/* Mercado Libre */}
-            <div className="space-y-2">
+            {canUseEcommerce && <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <h4 className="text-sm font-medium text-white">Mercado Libre</h4>
                 <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
@@ -1300,9 +1303,9 @@ export default function Integrations({ token, onConnectionChange }: Integrations
               <p className="text-xs text-gray-400">
                 {t('integrations.mercado_desc')}
               </p>
-            </div>
+            </div>}
 
-            <div className="border-t border-white/10"></div>
+            {canUseEcommerce && <div className="border-t border-white/10"></div>}
 
 
             {/* Catálogo de productos: Stripe o Shopify */}
@@ -1318,7 +1321,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                 </div>
               )}
 
-              {catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
+              {canUseEcommerce && catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
                 <label className="block space-y-2">
                   <span className="text-xs text-gray-300">{t('integrations.catalog_source')}</span>
                   <select
@@ -1347,11 +1350,11 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <h5 className="text-sm font-medium text-white">{t('integrations.internal_catalog')}</h5>
-                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: 20 })}</p>
+                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: maxCatalogProducts })}</p>
                     </div>
                     <button
                       onClick={() => { setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' }); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
-                      disabled={stripeProducts.length >= 20 || catalogSaving}
+                      disabled={stripeProducts.length >= maxCatalogProducts || catalogSaving}
                       className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40"
                     >
                       + {t('integrations.add_product')}
@@ -1402,8 +1405,8 @@ export default function Integrations({ token, onConnectionChange }: Integrations
               )}
             </div>
 
-      {/* ── Shopify ── */}
-      <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
+      {/* ── Shopify: solo E-commerce ── */}
+      {canUseEcommerce && <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
         <button
           onClick={() => toggleSection('shopify')}
           className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
@@ -1542,7 +1545,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       </div>
           </div>
         )}
-      </div>
+      </div>}
 
       {/* Web */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
