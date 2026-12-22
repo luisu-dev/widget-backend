@@ -389,6 +389,106 @@ def rough_token_count(text: str) -> int:
         return 0
     return max(1, len(text) // 4)
 
+def _usage_period_start(now: Optional[datetime] = None) -> datetime:
+    current = now or datetime.now(timezone.utc)
+    return datetime(current.year, current.month, 1, tzinfo=timezone.utc)
+
+
+async def get_tenant_usage(tenant_slug: str) -> dict:
+    period_start = _usage_period_start()
+    if not db_engine or not tenant_slug:
+        return {"period_start": period_start, "input_tokens": 0, "output_tokens": 0, "whatsapp_utility_messages": 0}
+    async with db_engine.connect() as conn:
+        row = (await conn.execute(text("""
+            SELECT input_tokens, output_tokens, whatsapp_utility_messages
+            FROM tenant_usage_monthly
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {"tenant": tenant_slug, "period_start": period_start})).first()
+    return {
+        "period_start": period_start,
+        "input_tokens": int(row.input_tokens) if row else 0,
+        "output_tokens": int(row.output_tokens) if row else 0,
+        "whatsapp_utility_messages": int(row.whatsapp_utility_messages) if row else 0,
+    }
+
+
+async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> int:
+    """Return the maximum output tokens allowed for this request; reject exhausted tenants."""
+    if not tenant_slug or not db_engine:
+        return 4096
+    tenant = await fetch_tenant(tenant_slug)
+    settings = (tenant or {}).get("settings") or {}
+    plan_key = settings.get("plan_key") or "starter_web"
+    usage = await get_tenant_usage(tenant_slug)
+    input_limit = get_limit(plan_key, "tokens_input_monthly")
+    output_limit = get_limit(plan_key, "tokens_output_monthly")
+    total_limit = get_limit(plan_key, "tokens_total_monthly")
+    estimated_input = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
+    used_total = usage["input_tokens"] + usage["output_tokens"]
+    if (usage["input_tokens"] + estimated_input > input_limit
+            or used_total + estimated_input >= total_limit
+            or usage["output_tokens"] >= output_limit):
+        raise HTTPException(status_code=429, detail={
+            "code": "monthly_token_quota_exceeded",
+            "message": "Tu paquete alcanzó su límite mensual de tokens. El uso se restablece en el siguiente periodo.",
+            "usage": usage,
+        })
+    remaining_output = min(output_limit - usage["output_tokens"], total_limit - used_total - estimated_input)
+    return max(1, min(4096, remaining_output))
+
+
+async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens: int) -> None:
+    if not db_engine or not tenant_slug or (input_tokens <= 0 and output_tokens <= 0):
+        return
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly
+                (tenant_slug, period_start, input_tokens, output_tokens, updated_at)
+            VALUES (:tenant, :period_start, :input_tokens, :output_tokens, NOW())
+            ON CONFLICT (tenant_slug, period_start) DO UPDATE SET
+                input_tokens = tenant_usage_monthly.input_tokens + EXCLUDED.input_tokens,
+                output_tokens = tenant_usage_monthly.output_tokens + EXCLUDED.output_tokens,
+                updated_at = NOW()
+        """), {
+            "tenant": tenant_slug,
+            "period_start": period_start,
+            "input_tokens": max(0, int(input_tokens or 0)),
+            "output_tokens": max(0, int(output_tokens or 0)),
+        })
+
+
+async def tracked_chat_completion(tenant_slug: str, messages: list[dict], timeout: Optional[float] = None):
+    output_limit = await ensure_token_budget(tenant_slug, messages)
+    request_client = client.with_options(timeout=timeout) if timeout else client
+    response = request_client.chat.completions.create(
+        model=OPENAI_MODEL,
+        messages=messages,
+        max_tokens=output_limit,
+    )
+    usage = getattr(response, "usage", None)
+    if usage:
+        await record_token_usage(tenant_slug, int(getattr(usage, "prompt_tokens", 0) or 0),
+                                 int(getattr(usage, "completion_tokens", 0) or 0))
+    return response
+
+
+@app.get("/auth/usage")
+async def auth_usage(current=Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    plan_key = settings.get("plan_key") or "starter_web"
+    definition = get_plan_definition(plan_key) or get_plan_definition("starter_web")
+    usage = await get_tenant_usage(current["tenant_slug"])
+    limits = definition["limits"]
+    return {
+        "plan": plan_key,
+        "period_start": usage["period_start"].isoformat(),
+        "period_end": (usage["period_start"] + timedelta(days=32)).replace(day=1).isoformat(),
+        "usage": usage,
+        "limits": limits,
+    }
+
 # ── Utils de contacto ──────────────────────────────────────────────────
 def clean_phone_for_wa(phone: Optional[str]) -> Optional[str]:
     if not phone:
@@ -2655,13 +2755,13 @@ async def options_events():
     return Response(status_code=204)
 
 # ── Chat sin streaming ─────────────────────────────────────────────────
-def generate_answer(messages: list[dict]) -> str:
+async def generate_answer(messages: list[dict], tenant_slug: str = "") -> str:
     if USE_MOCK:
         last = next((m for m in reversed(messages) if m["role"] == "user"), {"content": ""})
         return f"(mock) Recibí: {last['content']}"
     try:
-        resp = client.chat.completions.create(model=OPENAI_MODEL, messages=messages)
-        return resp.choices[0].message.content
+        resp = await tracked_chat_completion(tenant_slug, messages)
+        return resp.choices[0].message.content or ""
     except OpenAIError as e:
         log.error(f"OpenAI error: {e}")
         raise HTTPException(status_code=502, detail="AI service error")
@@ -2687,7 +2787,7 @@ async def chat(input: ChatIn, request: Request, tenant: str = Query(default=""))
     if catalog_summary:
         system_prompt = f"{system_prompt}\n\n{catalog_summary}"
     messages = build_messages_with_history(sid, system_prompt)
-    answer = generate_answer(messages)
+    answer = await generate_answer(messages, tenant)
     add_message(sid, "assistant", answer)
     asyncio.create_task(store_event(tenant or "public", sid, "msg_out", {"text": answer[:MAX_TEXT_LENGTH]}))
     asyncio.create_task(log_message(tenant or "public", sid, "web", "out", answer, author="assistant"))
@@ -3120,7 +3220,7 @@ async def meta_webhook_events(
                     messages_ctx = build_messages_with_history(sid, system_prompt)
                     try:
                         client_rt = client.with_options(timeout=12.0)
-                        resp = client_rt.chat.completions.create(model=OPENAI_MODEL, messages=messages_ctx)
+                        resp = await tracked_chat_completion(tenant_slug, messages_ctx, timeout=12.0)
                         answer = resp.choices[0].message.content or "Gracias por escribir. Te atiendo enseguida."
                     except Exception as e:
                         log.warning(f"[{rid}] meta LLM error: {e}")
@@ -3296,10 +3396,7 @@ async def meta_webhook_events(
                         ]
                         try:
                             client_reply = client.with_options(timeout=10.0)
-                            resp = client_reply.chat.completions.create(
-                                model=OPENAI_MODEL,
-                                messages=reply_messages,
-                            )
+                            resp = await tracked_chat_completion(tenant_slug, reply_messages, timeout=10.0)
                             candidate = (resp.choices[0].message.content or "").strip()
                             if candidate:
                                 public_reply = candidate
