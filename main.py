@@ -4145,6 +4145,7 @@ async def get_user_tenants(current = Depends(require_user)):
             )
 
             tenant_data["has_facebook"] = fb_count > 0
+            tenant_data["stripe_acct"] = tenant_data.get("stripe_acct") or settings.get("stripe_acct")
             tenant_data["settings"] = sanitize_public_data(settings)
             tenant_data["integrations"] = {
                 "facebook": fb_count > 0,
@@ -8746,6 +8747,7 @@ async def admin_list_all_tenants(request: Request):
         for row in rows:
             d = dict(row)
             settings = d.get("settings") or {}
+            d["stripe_acct"] = d.get("stripe_acct") or settings.get("stripe_acct")
             fb_result = await conn.execute(
                 text("SELECT COUNT(*) FROM facebook_pages WHERE tenant_slug = :slug"),
                 {"slug": d["slug"]}
