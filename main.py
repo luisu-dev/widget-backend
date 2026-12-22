@@ -8783,9 +8783,8 @@ async def create_pre_registration(body: PreRegistrationIn):
     # Validar que el plan sea válido
     canonical_plan = normalize_plan_key(body.plan)
     if body.plan == "cart":
-        if not cart_line_items:
-            raise HTTPException(400, "El carrito no tiene productos válidos")
-    elif canonical_plan is None:
+        raise HTTPException(400, "El registro de clientes acepta únicamente los paquetes Starter Web y E-commerce.")
+    if canonical_plan is None:
         raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
 
     # Verificar que el slug no esté ya en uso
@@ -8808,6 +8807,11 @@ async def create_pre_registration(body: PreRegistrationIn):
                 if not result.fetchone():
                     break
                 counter += 1
+
+        # El correo es único a nivel de plataforma; evitar cobrar antes de detectar duplicados.
+        result = await conn.execute(text("SELECT id FROM users WHERE email = :email"), {"email": body.email.strip().lower()})
+        if result.fetchone():
+            raise HTTPException(409, "Este correo ya tiene una cuenta. Inicia sesión o recupera tu contraseña.")
 
         # Verificar en pre-registros pendientes
         result = await conn.execute(
@@ -8847,12 +8851,7 @@ async def create_pre_registration(body: PreRegistrationIn):
         raise HTTPException(500, "Tenant de procesamiento de pagos no configurado")
 
     line_items = []
-    if body.plan == "cart":
-        for item in cart_line_items:
-            price_id = (item.price or "").strip()
-            if price_id:
-                line_items.append({"price": price_id, "quantity": max(1, int(item.quantity or 1))})
-    else:
+    if canonical_plan:
         # Los precios se resuelven en servidor: mensualidad + setup único.
         prices = _tenant_stripe_prices(t)
         if canonical_plan not in prices:
