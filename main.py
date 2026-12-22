@@ -342,7 +342,7 @@ async def require_user(request: Request) -> dict:
 
 
 
-async def require_feature(feature: str):
+def require_feature(feature: str):
     """Authorize a tenant feature from its assigned plan; unknown plans fail closed."""
     async def _check(current: dict = Depends(require_user)):
         tenant = await fetch_tenant(current["tenant_slug"])
