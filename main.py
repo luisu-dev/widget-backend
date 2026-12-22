@@ -3019,7 +3019,7 @@ async def meta_webhook_events(
                                 system_prompt = f"{system_prompt}\n\n{catalog_summary}"
                             messages_ctx = build_messages_with_history(sid, system_prompt)
                             try:
-                                answer = generate_answer(messages_ctx)
+                                answer = await generate_answer(messages_ctx, tenant_slug)
                             except Exception as e:
                                 log.warning(f"[{rid}] WhatsApp Cloud LLM error: {e}")
                                 answer = "Gracias por escribir. Te atiendo enseguida."
@@ -3524,10 +3524,7 @@ async def meta_webhook_events(
                         ]
                         try:
                             client_reply = client.with_options(timeout=10.0)
-                            resp = client_reply.chat.completions.create(
-                                model=OPENAI_MODEL,
-                                messages=reply_messages,
-                            )
+                            resp = await tracked_chat_completion(tenant_slug, reply_messages, timeout=10.0)
                             candidate = (resp.choices[0].message.content or "").strip()
                             if candidate:
                                 public_reply = candidate
@@ -7045,7 +7042,7 @@ async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default=
     if catalog_summary:
         system_prompt = f"{system_prompt}\n\n{catalog_summary}"
     messages = build_messages_with_history(sid, system_prompt)
-    answer = generate_answer(messages)
+    answer = await generate_answer(messages, tenant)
 
     # Si el bot mencionó algún producto del catálogo, adjuntar detalles como texto
     if catalog_items:
