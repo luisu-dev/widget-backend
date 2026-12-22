@@ -418,31 +418,94 @@ async def get_tenant_usage(tenant_slug: str) -> dict:
     }
 
 
-async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> int:
-    """Return the maximum output tokens allowed for this request; reject exhausted tenants."""
+async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> dict:
+    """Atomically reserve monthly input/output capacity before calling the model."""
     if not tenant_slug:
-        return 4096
+        return {"period_start": _usage_period_start(), "estimated_input": 0, "reserved_output": 4096, "max_output_tokens": 4096}
     if not db_engine:
         raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos validar tu límite mensual en este momento. Intenta más tarde."})
     tenant = await fetch_tenant(tenant_slug)
     settings = (tenant or {}).get("settings") or {}
     plan_key = settings.get("plan_key") or "starter_web"
-    usage = await get_tenant_usage(tenant_slug)
     input_limit = get_limit(plan_key, "tokens_input_monthly")
     output_limit = get_limit(plan_key, "tokens_output_monthly")
     total_limit = get_limit(plan_key, "tokens_total_monthly")
-    estimated_input = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
-    used_total = usage["input_tokens"] + usage["output_tokens"]
-    if (usage["input_tokens"] + estimated_input > input_limit
-            or used_total + estimated_input >= total_limit
-            or usage["output_tokens"] >= output_limit):
-        raise HTTPException(status_code=429, detail={
-            "code": "monthly_token_quota_exceeded",
-            "message": "Tu paquete alcanzó su límite mensual de tokens. El uso se restablece en el siguiente periodo.",
-            "usage": usage,
+    raw_estimate = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
+    estimated_input = max(1, int(raw_estimate * 1.2))
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly (tenant_slug, period_start)
+            VALUES (:tenant, :period_start)
+            ON CONFLICT (tenant_slug, period_start) DO NOTHING
+        """), {"tenant": tenant_slug, "period_start": period_start})
+        row = (await conn.execute(text("""
+            SELECT input_tokens, output_tokens, reserved_input_tokens, reserved_output_tokens
+            FROM tenant_usage_monthly
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+            FOR UPDATE
+        """), {"tenant": tenant_slug, "period_start": period_start})).first()
+        used_input = int(row.input_tokens or 0)
+        used_output = int(row.output_tokens or 0)
+        reserved_input = int(row.reserved_input_tokens or 0)
+        reserved_output = int(row.reserved_output_tokens or 0)
+        if (used_input + reserved_input + estimated_input > input_limit
+                or used_output + reserved_output >= output_limit
+                or used_input + used_output + reserved_input + reserved_output + estimated_input >= total_limit):
+            raise HTTPException(status_code=429, detail={
+                "code": "monthly_token_quota_exceeded",
+                "message": "Tu paquete alcanzó su límite mensual de tokens. El uso se restablece en el siguiente periodo.",
+                "usage": {"input_tokens": used_input, "output_tokens": used_output},
+            })
+        max_output = min(
+            4096,
+            output_limit - used_output - reserved_output,
+            total_limit - used_input - used_output - reserved_input - reserved_output - estimated_input,
+        )
+        if max_output <= 0:
+            raise HTTPException(status_code=429, detail={"code": "monthly_token_quota_exceeded", "message": "Tu paquete alcanzó su límite mensual de tokens."})
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET reserved_input_tokens = reserved_input_tokens + :input_reservation,
+                reserved_output_tokens = reserved_output_tokens + :output_reservation,
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {
+            "tenant": tenant_slug,
+            "period_start": period_start,
+            "input_reservation": estimated_input,
+            "output_reservation": max_output,
         })
-    remaining_output = min(output_limit - usage["output_tokens"], total_limit - used_total - estimated_input)
-    return max(1, min(4096, remaining_output))
+    return {
+        "period_start": period_start,
+        "estimated_input": estimated_input,
+        "reserved_output": max_output,
+        "max_output_tokens": max_output,
+    }
+
+
+async def settle_token_budget(tenant_slug: str, reservation: dict, input_tokens: int, output_tokens: int) -> None:
+    if not tenant_slug:
+        return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos registrar el consumo de tu paquete en este momento."})
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET input_tokens = input_tokens + :actual_input,
+                output_tokens = output_tokens + :actual_output,
+                reserved_input_tokens = GREATEST(0, reserved_input_tokens - :reserved_input),
+                reserved_output_tokens = GREATEST(0, reserved_output_tokens - :reserved_output),
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {
+            "tenant": tenant_slug,
+            "period_start": reservation["period_start"],
+            "actual_input": max(0, int(input_tokens or 0)),
+            "actual_output": max(0, int(output_tokens or 0)),
+            "reserved_input": int(reservation.get("estimated_input", 0)),
+            "reserved_output": int(reservation.get("reserved_output", 0)),
+        })
 
 
 async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens: int) -> None:
@@ -507,18 +570,27 @@ async def release_utility_message(tenant_slug: str) -> None:
 
 
 async def tracked_chat_completion(tenant_slug: str, messages: list[dict], timeout: Optional[float] = None):
-    output_limit = await ensure_token_budget(tenant_slug, messages)
-    request_client = client.with_options(timeout=timeout) if timeout else client
-    response = request_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=messages,
-        max_tokens=output_limit,
-    )
-    usage = getattr(response, "usage", None)
-    if usage:
-        await record_token_usage(tenant_slug, int(getattr(usage, "prompt_tokens", 0) or 0),
-                                 int(getattr(usage, "completion_tokens", 0) or 0))
-    return response
+    reservation = await ensure_token_budget(tenant_slug, messages)
+    try:
+        request_client = client.with_options(timeout=timeout) if timeout else client
+        response = request_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=messages,
+            max_tokens=reservation["max_output_tokens"],
+        )
+        usage = getattr(response, "usage", None)
+        if usage:
+            await settle_token_budget(
+                tenant_slug, reservation,
+                int(getattr(usage, "prompt_tokens", 0) or 0),
+                int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        else:
+            await settle_token_budget(tenant_slug, reservation, reservation["estimated_input"], 0)
+        return response
+    except Exception:
+        await settle_token_budget(tenant_slug, reservation, 0, 0)
+        raise
 
 
 @app.get("/auth/usage")
@@ -1343,11 +1415,15 @@ async def on_startup():
                         period_start TIMESTAMPTZ NOT NULL,
                         input_tokens BIGINT NOT NULL DEFAULT 0,
                         output_tokens BIGINT NOT NULL DEFAULT 0,
+                        reserved_input_tokens BIGINT NOT NULL DEFAULT 0,
+                        reserved_output_tokens BIGINT NOT NULL DEFAULT 0,
                         whatsapp_utility_messages INTEGER NOT NULL DEFAULT 0,
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         PRIMARY KEY (tenant_slug, period_start)
                     )
                 """))
+                await conn.execute(text("ALTER TABLE tenant_usage_monthly ADD COLUMN IF NOT EXISTS reserved_input_tokens BIGINT NOT NULL DEFAULT 0"))
+                await conn.execute(text("ALTER TABLE tenant_usage_monthly ADD COLUMN IF NOT EXISTS reserved_output_tokens BIGINT NOT NULL DEFAULT 0"))
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS mercadolibre_pending_answers (
                         id BIGSERIAL PRIMARY KEY,
