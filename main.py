@@ -9874,7 +9874,7 @@ async def stripe_checkout_send_whatsapp(body: SendWaCheckoutIn, tenant: str = Qu
     to_e164 = norm_phone(to)
     txt = f"Hola 👋 Aquí tienes tu enlace de pago seguro: {url}\n\nSi necesitas ayuda, responde este WhatsApp."
     try:
-        await twilio_send_whatsapp(tenant, to_e164, txt)
+        await twilio_send_whatsapp(tenant, to_e164, txt, category="utility")
     except Exception as e:
         log.error(f"WA send error: {e}")
         raise HTTPException(502, "No se pudo enviar el WhatsApp")
