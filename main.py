@@ -4363,6 +4363,10 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
     if completed:
         settings["onboarding_complete"] = True
         settings["onboarding_completed_at"] = datetime.now(timezone.utc).isoformat()
+    notify_website_request = website_type == "build_with_acidia" and completed and not onboarding.get("website_request_notified")
+    if notify_website_request:
+        onboarding["website_request_notified"] = True
+        settings["onboarding"] = onboarding
     async with db_engine.begin() as conn:
         await conn.execute(text("""
             UPDATE tenants
@@ -4373,7 +4377,7 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
             "settings": json.dumps(settings),
             "slug": current["tenant_slug"],
         })
-        if website_type == "build_with_acidia":
+        if notify_website_request:
             await conn.execute(text("""
                 INSERT INTO events (tenant_slug, session_id, type, payload)
                 VALUES (:tenant, :sid, 'website_build_request', CAST(:payload AS JSONB))
@@ -4387,7 +4391,7 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
                     "website_url": onboarding.get("website_url"),
                 }),
             })
-    if website_type == "build_with_acidia":
+    if notify_website_request:
         await send_email_notification(
             to_email=ADMIN_EMAIL,
             subject=f"Solicitud de sitio web AcidIA: {tenant.get('name')}",
