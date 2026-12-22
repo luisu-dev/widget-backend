@@ -2157,6 +2157,35 @@ def build_system_for_tenant(tenant: Optional[dict], page_settings: Optional[dict
 CATALOG_CACHE: Dict[str, dict] = {}
 CATALOG_TTL_SECONDS = 300  # 5 minutos
 
+async def fetch_stripe_catalog(tenant: dict) -> list[dict]:
+    """Lee el catálogo interno directamente desde la cuenta Stripe Connect del tenant."""
+    acct = _tenant_stripe_acct(tenant)
+    if not acct:
+        return []
+    products = stripe.Product.list(active=True, limit=100, expand=["data.default_price"], stripe_account=acct)
+    items: list[dict] = []
+    for product in products.auto_paging_iter():
+        default_price = getattr(product, "default_price", None)
+        if isinstance(default_price, str):
+            default_price = stripe.Price.retrieve(default_price, stripe_account=acct)
+        amount = getattr(default_price, "unit_amount", None) if default_price else None
+        currency = (getattr(default_price, "currency", "mxn") if default_price else "mxn").upper()
+        price_display = f"${amount / 100:,.2f} {currency}" if amount is not None else ""
+        images = getattr(product, "images", []) or []
+        items.append({
+            "name": getattr(product, "name", "") or "",
+            "description": getattr(product, "description", "") or "",
+            "product_id": product.id,
+            "price_id": getattr(default_price, "id", "") if default_price else "",
+            "price_display": price_display,
+            "image": images[0] if images else None,
+            "url": getattr(product, "url", None),
+            "metadata": dict(getattr(product, "metadata", {}) or {}),
+            "raw": {"stripe": True},
+        })
+    return items
+
+
 async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
     s = (t or {}).get("settings", {}) or {}
     slug = (t or {}).get("slug", "")
@@ -2167,85 +2196,26 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
     if cached and (now - cached.get("at", 0)) < CATALOG_TTL_SECONDS:
         return cached.get("items", []) or []
 
-    # Shopify tiene prioridad si hay credenciales
-    if s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")):
-        try:
-            items = await fetch_shopify_catalog(t)
-            if items:
-                CATALOG_CACHE[slug] = {"at": now, "items": items}
-                return items
-        except Exception as e:
-            log.error(f"shopify catalog failed for {slug}: {type(e).__name__}: {e}")
+    shopify_available = bool(s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
+    stripe_available = bool(_tenant_stripe_acct(t))
+    selected_source = str(s.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
 
-    url = s.get("catalog_url")
-    if not url:
-        return []
     try:
-        async with httpx.AsyncClient(timeout=6.0) as cx:
-            r = await cx.get(str(url))
-            r.raise_for_status()
-            data = r.json()
+        if selected_source == "shopify":
+            if not shopify_available:
+                return []
+            items = await fetch_shopify_catalog(t)
+        elif selected_source == "stripe":
+            if not stripe_available:
+                return []
+            items = await fetch_stripe_catalog(t)
+        else:
+            items = []
+        CATALOG_CACHE[slug] = {"at": now, "items": items}
+        return items
     except Exception as e:
-        log.warning(f"catalog fetch failed for {slug}: {e}")
-        return cached.get("items", []) if cached else []
-
-    items: list[dict] = []
-    if isinstance(data, list):
-        items = [x for x in data if isinstance(x, dict)]
-    elif isinstance(data, dict):
-        for key in ("items", "products", "catalog", "data", "plans"):
-            v = data.get(key)
-            if isinstance(v, list):
-                items = [x for x in v if isinstance(x, dict)]
-                break
-
-    # normalizar campos más comunes
-    normd: list[dict] = []
-    for it in items[:200]:
-        # Nombre: acepta title, name, Nombre
-        name = str(it.get("title") or it.get("name") or it.get("Nombre") or "").strip()
-
-        # Descripción: primero intenta description, luego construye desde features o price
-        desc = str(it.get("description") or it.get("Descripcion") or it.get("Descripción") or "").strip()
-        if not desc:
-            # Construir descripción desde features (primeras 3)
-            if "features" in it and isinstance(it.get("features"), list):
-                features_list = [str(f).strip() for f in it["features"][:3] if f]
-                desc = " • ".join(features_list)
-            # Si tampoco hay features, usar el campo price si existe
-            elif "price" in it:
-                desc = str(it.get("price", "")).strip()
-
-        # ID del producto: key, product_id, stripe_product_id, stripe_id, id
-        pid = str(it.get("key") or it.get("product_id") or it.get("stripe_product_id") or it.get("stripe_id") or it.get("id") or "").strip()
-
-        # ID del precio: priceId (camelCase), price_id (snake_case), stripe_price_id, default_price
-        prc = str(it.get("priceId") or it.get("price_id") or it.get("stripe_price_id") or it.get("default_price") or "").strip()
-
-        # Metadata
-        meta = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
-
-        # Preservar campos adicionales útiles del JSON original
-        extra_fields = {}
-        if "image" in it:
-            extra_fields["image"] = it["image"]
-        if "price" in it:
-            extra_fields["price_display"] = it["price"]
-        if "sections" in it:
-            extra_fields["sections"] = it["sections"]
-
-        normd.append({
-            "name": name,
-            "description": desc,
-            "product_id": pid,
-            "price_id": prc,
-            "metadata": meta,
-            **extra_fields,  # Agregar campos extra
-            "raw": it
-        })
-
-    CATALOG_CACHE[slug] = {"at": now, "items": normd}
-    return normd
+        log.error(f"{selected_source} catalog failed for {slug}: {type(e).__name__}: {e}")
+        return cached.get("items", []) if cached and cached.get("source") == selected_source else []
 
 def summarize_catalog_for_prompt(items: list[dict], max_items: int = 14, max_desc: int = 120) -> str:
     if not items:
@@ -7643,6 +7613,193 @@ async def shopify_list_products(current = Depends(require_user)):
         "total": len(items),
         "products": [_format_product_card(p) for p in items],
     }
+
+
+
+# ── Catálogo interno administrado por AcidIA (Stripe Connect) ──────────
+STRIPE_CATALOG_MAX_PRODUCTS = 20
+
+
+async def _get_current_stripe_catalog_context(current: dict):
+    tenant_slug = current["tenant_slug"]
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    acct = _tenant_stripe_acct(tenant)
+    if not acct:
+        raise HTTPException(409, "Conecta Stripe antes de administrar tu catálogo.")
+    return tenant, acct
+
+
+def _stripe_catalog_product_payload(product, acct: str) -> dict:
+    default_price = getattr(product, "default_price", None)
+    if isinstance(default_price, str):
+        try:
+            default_price = stripe.Price.retrieve(default_price, stripe_account=acct)
+        except Exception:
+            default_price = None
+    amount = getattr(default_price, "unit_amount", None) if default_price else None
+    currency = (getattr(default_price, "currency", "mxn") if default_price else "mxn").upper()
+    images = getattr(product, "images", []) or []
+    return {
+        "id": product.id,
+        "name": getattr(product, "name", "") or "",
+        "description": getattr(product, "description", "") or "",
+        "image": images[0] if images else "",
+        "price_id": getattr(default_price, "id", "") if default_price else "",
+        "amount": amount / 100 if amount is not None else None,
+        "currency": currency,
+        "price_display": f"${amount / 100:,.2f} {currency}" if amount is not None else "Sin precio",
+        "active": bool(getattr(product, "active", True)),
+        "created": getattr(product, "created", None),
+    }
+
+
+def _stripe_catalog_active_products(acct: str):
+    response = stripe.Product.list(active=True, limit=100, stripe_account=acct)
+    return list(response.auto_paging_iter())
+
+
+@app.get("/v1/admin/catalog/products")
+async def stripe_catalog_list(current=Depends(require_user)):
+    tenant, acct = await _get_current_stripe_catalog_context(current)
+    try:
+        products = _stripe_catalog_active_products(acct)
+        return {
+            "products": [_stripe_catalog_product_payload(p, acct) for p in products],
+            "total": len(products),
+            "limit": STRIPE_CATALOG_MAX_PRODUCTS,
+            "source": "stripe",
+        }
+    except Exception as e:
+        log.exception("Stripe catalog list failed for %s", tenant["slug"])
+        raise HTTPException(502, "No se pudo consultar el catálogo de Stripe.") from e
+
+
+@app.post("/v1/admin/catalog/products")
+async def stripe_catalog_create(body: dict, current=Depends(require_user)):
+    tenant, acct = await _get_current_stripe_catalog_context(current)
+    name = str(body.get("name") or "").strip()
+    description = str(body.get("description") or "").strip()
+    image = str(body.get("image") or "").strip()
+    currency = str(body.get("currency") or "mxn").strip().lower()
+    try:
+        amount = float(body.get("amount"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Ingresa un precio válido.")
+    if not name:
+        raise HTTPException(400, "El nombre del producto es obligatorio.")
+    if amount <= 0 or amount > 99999999:
+        raise HTTPException(400, "El precio debe ser mayor que cero.")
+    if not re.fullmatch(r"[a-z]{3}", currency):
+        raise HTTPException(400, "La moneda debe ser un código de tres letras.")
+    if image and not image.startswith(("https://", "http://")):
+        raise HTTPException(400, "La imagen debe ser una URL HTTP o HTTPS.")
+    try:
+        active_products = _stripe_catalog_active_products(acct)
+        if len(active_products) >= STRIPE_CATALOG_MAX_PRODUCTS:
+            raise HTTPException(409, f"El catálogo admite hasta {STRIPE_CATALOG_MAX_PRODUCTS} productos activos.")
+        product_args = {"name": name, "description": description, "metadata": {"acidia_managed": "true", "tenant_slug": tenant["slug"]}, "stripe_account": acct}
+        if image:
+            product_args["images"] = [image]
+        product = stripe.Product.create(**product_args)
+        price = stripe.Price.create(
+            product=product.id,
+            unit_amount=round(amount * 100),
+            currency=currency,
+            stripe_account=acct,
+        )
+        product = stripe.Product.modify(product.id, default_price=price.id, stripe_account=acct)
+        CATALOG_CACHE.pop(tenant["slug"], None)
+        return {"product": _stripe_catalog_product_payload(product, acct), "total": len(active_products) + 1, "limit": STRIPE_CATALOG_MAX_PRODUCTS}
+    except HTTPException:
+        raise
+    except Exception as e:
+        log.exception("Stripe catalog create failed for %s", tenant["slug"])
+        raise HTTPException(502, "Stripe no pudo crear el producto. Verifica los datos e inténtalo de nuevo.") from e
+
+
+@app.put("/v1/admin/catalog/products/{product_id}")
+async def stripe_catalog_update(product_id: str, body: dict, current=Depends(require_user)):
+    tenant, acct = await _get_current_stripe_catalog_context(current)
+    name = str(body.get("name") or "").strip()
+    description = str(body.get("description") or "").strip()
+    image = str(body.get("image") or "").strip()
+    currency = str(body.get("currency") or "mxn").strip().lower()
+    try:
+        amount = float(body.get("amount"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "Ingresa un precio válido.")
+    if not name:
+        raise HTTPException(400, "El nombre del producto es obligatorio.")
+    if amount <= 0 or amount > 99999999:
+        raise HTTPException(400, "El precio debe ser mayor que cero.")
+    if not re.fullmatch(r"[a-z]{3}", currency):
+        raise HTTPException(400, "La moneda debe ser un código de tres letras.")
+    if image and not image.startswith(("https://", "http://")):
+        raise HTTPException(400, "La imagen debe ser una URL HTTP o HTTPS.")
+    try:
+        existing = stripe.Product.retrieve(product_id, expand=["default_price"], stripe_account=acct)
+        old_price = getattr(existing, "default_price", None)
+        old_price_id = old_price if isinstance(old_price, str) else getattr(old_price, "id", None)
+        product_args = {"name": name, "description": description, "images": [image] if image else [], "stripe_account": acct}
+        product = stripe.Product.modify(product_id, **product_args)
+        price = stripe.Price.create(product=product_id, unit_amount=round(amount * 100), currency=currency, stripe_account=acct)
+        product = stripe.Product.modify(product_id, default_price=price.id, stripe_account=acct)
+        if old_price_id and old_price_id != price.id:
+            try:
+                stripe.Price.modify(old_price_id, active=False, stripe_account=acct)
+            except Exception as price_error:
+                log.warning("Could not archive previous Stripe price %s: %s", old_price_id, price_error)
+        CATALOG_CACHE.pop(tenant["slug"], None)
+        return {"product": _stripe_catalog_product_payload(product, acct)}
+    except Exception as e:
+        log.exception("Stripe catalog update failed for %s", tenant["slug"])
+        raise HTTPException(502, "Stripe no pudo actualizar el producto.") from e
+
+
+@app.delete("/v1/admin/catalog/products/{product_id}")
+async def stripe_catalog_archive(product_id: str, current=Depends(require_user)):
+    tenant, acct = await _get_current_stripe_catalog_context(current)
+    try:
+        stripe.Product.modify(product_id, active=False, stripe_account=acct)
+        CATALOG_CACHE.pop(tenant["slug"], None)
+        return {"success": True, "message": "Producto archivado en Stripe."}
+    except Exception as e:
+        log.exception("Stripe catalog archive failed for %s", tenant["slug"])
+        raise HTTPException(502, "Stripe no pudo archivar el producto.") from e
+
+
+@app.put("/v1/admin/catalog/source")
+async def stripe_catalog_set_source(body: dict, current=Depends(require_user)):
+    tenant_slug = current["tenant_slug"]
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    source = str(body.get("source") or "").lower()
+    if source not in ("stripe", "shopify"):
+        raise HTTPException(400, "La fuente debe ser stripe o shopify.")
+    settings = tenant.get("settings") or {}
+    if source == "stripe" and not _tenant_stripe_acct(tenant):
+        raise HTTPException(409, "Conecta Stripe antes de seleccionar este catálogo.")
+    if source == "shopify" and not (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token"))):
+        raise HTTPException(409, "Conecta Shopify antes de seleccionar este catálogo.")
+    await merge_tenant_settings(tenant_slug, {"catalog_source": source})
+    CATALOG_CACHE.pop(tenant_slug, None)
+    return {"source": source, "success": True}
+
+
+@app.get("/v1/admin/catalog/source")
+async def stripe_catalog_get_source(current=Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = tenant.get("settings") or {}
+    shopify_available = bool(settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
+    stripe_available = bool(_tenant_stripe_acct(tenant))
+    source = settings.get("catalog_source") or ("shopify" if shopify_available else "stripe")
+    return {"source": source, "stripe_available": stripe_available, "shopify_available": shopify_available}
+
 
 
 def _verify_shopify_hmac(body: bytes, hmac_header: str, secret: str) -> bool:
