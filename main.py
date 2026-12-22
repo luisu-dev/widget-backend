@@ -26,6 +26,7 @@ import qrcode
 from fastapi.responses import StreamingResponse
 import mimetypes
 import resend
+from plan_entitlements import normalize_plan_key, get_plan_definition, get_limit
 
 
 
@@ -150,11 +151,15 @@ TWILIO_VALIDATE_SIGNATURE = as_bool(os.getenv("TWILIO_VALIDATE_SIGNATURE"), True
 # Resend (Email Service)
 SHOPIFY_CLIENT_ID     = os.getenv("SHOPIFY_CLIENT_ID", "").strip()
 SHOPIFY_CLIENT_SECRET = os.getenv("SHOPIFY_CLIENT_SECRET", "").strip()
+MERCADOLIBRE_CLIENT_ID = os.getenv("MERCADOLIBRE_CLIENT_ID", "").strip()
+MERCADOLIBRE_CLIENT_SECRET = os.getenv("MERCADOLIBRE_CLIENT_SECRET", "").strip()
+MERCADOLIBRE_REDIRECT_URI = os.getenv("MERCADOLIBRE_REDIRECT_URI", "").strip()
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 if RESEND_API_KEY:
     resend.api_key = RESEND_API_KEY
 ADMIN_EMAIL = os.getenv("ADMIN_EMAIL", "info@acidia.app").strip()
+RESEND_FROM_EMAIL = os.getenv("RESEND_FROM_EMAIL", "").strip()
 
 # ← NUEVO: evita NameError en el webhook
 META_DRY_RUN = as_bool(os.getenv("META_DRY_RUN"), False)
@@ -164,7 +169,7 @@ META_SEEN_MAX = env_int("META_SEEN_MAX", 500)
 #stripe keys 
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
-SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
+SITE_URL = os.getenv("SITE_URL", FRONTEND_BASE_URL).strip().rstrip("/")
 META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
 META_WHATSAPP_GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
 GRAPH = "https://graph.facebook.com/v20.0"
@@ -325,6 +330,8 @@ async def require_user(request: Request) -> dict:
     user = await fetch_user_by_id(int(payload.get("sub", 0)))
     if not user or user.get("tenant_slug") != payload.get("tenant"):
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    if user.get("must_change_password") and request.url.path != "/auth/change-password":
+        raise HTTPException(status_code=403, detail={"code": "password_change_required", "message": "Debes cambiar tu contraseña antes de continuar."})
     tenant = await fetch_tenant(user["tenant_slug"])
     if tenant:
         tenant_fb_user_id = (tenant.get("settings") or {}).get("fb_user_id")
@@ -332,6 +339,27 @@ async def require_user(request: Request) -> dict:
             user["fb_user_id"] = tenant_fb_user_id
     request.state.user = user
     return user
+
+
+
+def require_feature(feature: str):
+    """Authorize a tenant feature from its assigned plan; unknown plans fail closed."""
+    async def _check(current: dict = Depends(require_user)):
+        tenant = await fetch_tenant(current["tenant_slug"])
+        if not tenant:
+            raise HTTPException(404, "Tenant no encontrado")
+        settings = tenant.get("settings") or {}
+        plan_key = settings.get("plan_key") or "starter_web"
+        from plan_entitlements import has_feature
+        if not has_feature(plan_key, feature):
+            raise HTTPException(403, {
+                "code": "plan_feature_not_included",
+                "feature": feature,
+                "plan": plan_key,
+                "message": "Esta función no está incluida en tu paquete. Contacta a AcidIA para actualizar tu plan."
+            })
+        return current
+    return _check
 
 # ── Network helpers ────────────────────────────────────────────────────
 def get_client_ip(request: Request) -> str:
@@ -364,6 +392,222 @@ def rough_token_count(text: str) -> int:
     if not text:
         return 0
     return max(1, len(text) // 4)
+
+def _usage_period_start(now: Optional[datetime] = None) -> datetime:
+    current = now or datetime.now(timezone.utc)
+    return datetime(current.year, current.month, 1, tzinfo=timezone.utc)
+
+
+async def get_tenant_usage(tenant_slug: str) -> dict:
+    period_start = _usage_period_start()
+    if not tenant_slug:
+        return {"period_start": period_start, "input_tokens": 0, "output_tokens": 0, "whatsapp_utility_messages": 0}
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "El control de consumo no está disponible temporalmente."})
+    async with db_engine.connect() as conn:
+        row = (await conn.execute(text("""
+            SELECT input_tokens, output_tokens, whatsapp_utility_messages
+            FROM tenant_usage_monthly
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {"tenant": tenant_slug, "period_start": period_start})).first()
+    return {
+        "period_start": period_start,
+        "input_tokens": int(row.input_tokens) if row else 0,
+        "output_tokens": int(row.output_tokens) if row else 0,
+        "whatsapp_utility_messages": int(row.whatsapp_utility_messages) if row else 0,
+    }
+
+
+async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> dict:
+    """Atomically reserve monthly input/output capacity before calling the model."""
+    if not tenant_slug:
+        return {"period_start": _usage_period_start(), "estimated_input": 0, "reserved_output": 4096, "max_output_tokens": 4096}
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos validar tu límite mensual en este momento. Intenta más tarde."})
+    tenant = await fetch_tenant(tenant_slug)
+    settings = (tenant or {}).get("settings") or {}
+    plan_key = settings.get("plan_key") or "starter_web"
+    input_limit = get_limit(plan_key, "tokens_input_monthly")
+    output_limit = get_limit(plan_key, "tokens_output_monthly")
+    total_limit = get_limit(plan_key, "tokens_total_monthly")
+    raw_estimate = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
+    estimated_input = max(1, int(raw_estimate * 1.2))
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly (tenant_slug, period_start)
+            VALUES (:tenant, :period_start)
+            ON CONFLICT (tenant_slug, period_start) DO NOTHING
+        """), {"tenant": tenant_slug, "period_start": period_start})
+        row = (await conn.execute(text("""
+            SELECT input_tokens, output_tokens, reserved_input_tokens, reserved_output_tokens
+            FROM tenant_usage_monthly
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+            FOR UPDATE
+        """), {"tenant": tenant_slug, "period_start": period_start})).first()
+        used_input = int(row.input_tokens or 0)
+        used_output = int(row.output_tokens or 0)
+        reserved_input = int(row.reserved_input_tokens or 0)
+        reserved_output = int(row.reserved_output_tokens or 0)
+        if (used_input + reserved_input + estimated_input > input_limit
+                or used_output + reserved_output >= output_limit
+                or used_input + used_output + reserved_input + reserved_output + estimated_input >= total_limit):
+            raise HTTPException(status_code=429, detail={
+                "code": "monthly_token_quota_exceeded",
+                "message": "Tu paquete alcanzó su límite mensual de tokens. El uso se restablece en el siguiente periodo.",
+                "usage": {"input_tokens": used_input, "output_tokens": used_output},
+            })
+        max_output = min(
+            4096,
+            output_limit - used_output - reserved_output,
+            total_limit - used_input - used_output - reserved_input - reserved_output - estimated_input,
+        )
+        if max_output <= 0:
+            raise HTTPException(status_code=429, detail={"code": "monthly_token_quota_exceeded", "message": "Tu paquete alcanzó su límite mensual de tokens."})
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET reserved_input_tokens = reserved_input_tokens + :input_reservation,
+                reserved_output_tokens = reserved_output_tokens + :output_reservation,
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {
+            "tenant": tenant_slug,
+            "period_start": period_start,
+            "input_reservation": estimated_input,
+            "output_reservation": max_output,
+        })
+    return {
+        "period_start": period_start,
+        "estimated_input": estimated_input,
+        "reserved_output": max_output,
+        "max_output_tokens": max_output,
+    }
+
+
+async def settle_token_budget(tenant_slug: str, reservation: dict, input_tokens: int, output_tokens: int) -> None:
+    if not tenant_slug:
+        return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos registrar el consumo de tu paquete en este momento."})
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET input_tokens = input_tokens + :actual_input,
+                output_tokens = output_tokens + :actual_output,
+                reserved_input_tokens = GREATEST(0, reserved_input_tokens - :reserved_input),
+                reserved_output_tokens = GREATEST(0, reserved_output_tokens - :reserved_output),
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {
+            "tenant": tenant_slug,
+            "period_start": reservation["period_start"],
+            "actual_input": max(0, int(input_tokens or 0)),
+            "actual_output": max(0, int(output_tokens or 0)),
+            "reserved_input": int(reservation.get("estimated_input", 0)),
+            "reserved_output": int(reservation.get("reserved_output", 0)),
+        })
+
+
+async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens: int) -> None:
+    if not tenant_slug or (input_tokens <= 0 and output_tokens <= 0):
+        return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos registrar el consumo de tu paquete en este momento."})
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly
+                (tenant_slug, period_start, input_tokens, output_tokens, updated_at)
+            VALUES (:tenant, :period_start, :input_tokens, :output_tokens, NOW())
+            ON CONFLICT (tenant_slug, period_start) DO UPDATE SET
+                input_tokens = tenant_usage_monthly.input_tokens + EXCLUDED.input_tokens,
+                output_tokens = tenant_usage_monthly.output_tokens + EXCLUDED.output_tokens,
+                updated_at = NOW()
+        """), {
+            "tenant": tenant_slug,
+            "period_start": period_start,
+            "input_tokens": max(0, int(input_tokens or 0)),
+            "output_tokens": max(0, int(output_tokens or 0)),
+        })
+
+async def reserve_utility_message(tenant_slug: str) -> None:
+    if not tenant_slug:
+        return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos validar tus mensajes Utility en este momento."})
+    tenant = await fetch_tenant(tenant_slug)
+    plan_key = ((tenant or {}).get("settings") or {}).get("plan_key") or "starter_web"
+    limit = get_limit(plan_key, "whatsapp_utility_monthly")
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        result = await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly
+                (tenant_slug, period_start, whatsapp_utility_messages, updated_at)
+            VALUES (:tenant, :period_start, 1, NOW())
+            ON CONFLICT (tenant_slug, period_start) DO UPDATE SET
+                whatsapp_utility_messages = tenant_usage_monthly.whatsapp_utility_messages + 1,
+                updated_at = NOW()
+            WHERE tenant_usage_monthly.whatsapp_utility_messages < :limit
+            RETURNING whatsapp_utility_messages
+        """), {"tenant": tenant_slug, "period_start": period_start, "limit": limit})
+        if not result.fetchone():
+            raise HTTPException(status_code=429, detail={
+                "code": "monthly_whatsapp_utility_quota_exceeded",
+                "message": "Tu paquete alcanzó su límite mensual de mensajes Utility de WhatsApp."
+            })
+
+
+async def release_utility_message(tenant_slug: str) -> None:
+    if not db_engine or not tenant_slug:
+        return
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET whatsapp_utility_messages = GREATEST(0, whatsapp_utility_messages - 1),
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {"tenant": tenant_slug, "period_start": _usage_period_start()})
+
+
+async def tracked_chat_completion(tenant_slug: str, messages: list[dict], timeout: Optional[float] = None):
+    reservation = await ensure_token_budget(tenant_slug, messages)
+    try:
+        request_client = client.with_options(timeout=timeout) if timeout else client
+        response = request_client.chat.completions.create(
+            model=OPENAI_MODEL,
+            messages=messages,
+            max_tokens=reservation["max_output_tokens"],
+        )
+        usage = getattr(response, "usage", None)
+        if usage:
+            await settle_token_budget(
+                tenant_slug, reservation,
+                int(getattr(usage, "prompt_tokens", 0) or 0),
+                int(getattr(usage, "completion_tokens", 0) or 0),
+            )
+        else:
+            await settle_token_budget(tenant_slug, reservation, reservation["estimated_input"], 0)
+        return response
+    except Exception:
+        await settle_token_budget(tenant_slug, reservation, 0, 0)
+        raise
+
+
+@app.get("/auth/usage")
+async def auth_usage(current=Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    plan_key = settings.get("plan_key") or "starter_web"
+    definition = get_plan_definition(plan_key) or get_plan_definition("starter_web")
+    usage = await get_tenant_usage(current["tenant_slug"])
+    limits = definition["limits"]
+    return {
+        "plan": plan_key,
+        "period_start": usage["period_start"].isoformat(),
+        "period_end": (usage["period_start"] + timedelta(days=32)).replace(day=1).isoformat(),
+        "usage": usage,
+        "limits": limits,
+    }
 
 # ── Utils de contacto ──────────────────────────────────────────────────
 def clean_phone_for_wa(phone: Optional[str]) -> Optional[str]:
@@ -918,14 +1162,18 @@ def _tenant_stripe_prices(t: Optional[dict]) -> dict:
 
 # Precios por plan en centavos MXN (para la cuenta de la plataforma)
 _PLATFORM_PLAN_CENTS: dict = {
-    "starter":           50_000,  # $500 MXN/mes
+    "starter":           50_000,  # Legacy plan
+    "starter_web":       250_000, # $2,500 MXN/mes
+    "ecommerce":         400_000, # $4,000 MXN/mes
     "addon-whatsapp":    50_000,  # $500 MXN/mes
     "addon-ecommerce":   50_000,  # $500 MXN/mes
     "meta":             100_000,  # $1,000 MXN/mes (alias legacy)
 }
 
 _PLATFORM_PLAN_NAMES: dict = {
-    "starter":         "Acid IA – Plan Starter",
+    "starter":         "Acid IA – Plan Starter (legacy)",
+    "starter_web":     "AcidIA – Starter Web",
+    "ecommerce":       "AcidIA – E-commerce",
     "addon-whatsapp":  "Acid IA – Add-on WhatsApp",
     "addon-ecommerce": "Acid IA – Add-on E-commerce",
     "meta":            "Acid IA – Plan Meta",
@@ -1157,9 +1405,38 @@ async def on_startup():
                         updated_at TIMESTAMPTZ DEFAULT NOW()
                     );
                 """))
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE"))
                 await conn.execute(text(
                     "CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_slug)"
                 ))
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS tenant_usage_monthly (
+                        tenant_slug TEXT NOT NULL,
+                        period_start TIMESTAMPTZ NOT NULL,
+                        input_tokens BIGINT NOT NULL DEFAULT 0,
+                        output_tokens BIGINT NOT NULL DEFAULT 0,
+                        reserved_input_tokens BIGINT NOT NULL DEFAULT 0,
+                        reserved_output_tokens BIGINT NOT NULL DEFAULT 0,
+                        whatsapp_utility_messages INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (tenant_slug, period_start)
+                    )
+                """))
+                await conn.execute(text("ALTER TABLE tenant_usage_monthly ADD COLUMN IF NOT EXISTS reserved_input_tokens BIGINT NOT NULL DEFAULT 0"))
+                await conn.execute(text("ALTER TABLE tenant_usage_monthly ADD COLUMN IF NOT EXISTS reserved_output_tokens BIGINT NOT NULL DEFAULT 0"))
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS mercadolibre_pending_answers (
+                        id BIGSERIAL PRIMARY KEY,
+                        tenant_slug TEXT NOT NULL,
+                        question_id BIGINT NOT NULL,
+                        question_text TEXT NOT NULL,
+                        draft_text TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'pending',
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        approved_at TIMESTAMPTZ,
+                        UNIQUE (tenant_slug, question_id)
+                    )
+                """))
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS password_reset_tokens (
                         id BIGSERIAL PRIMARY KEY,
@@ -1341,22 +1618,30 @@ def _twilio_req_is_valid(request: Request, auth_token: str) -> bool:
         log.error(f"Error validando firma Twilio: {e}")
         return False
 
-async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str) -> dict:
-    t = await fetch_tenant(tenant_slug)
-    provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
-    if provider == "meta_cloud":
-        return await meta_whatsapp_send_text(t, to_e164, text)
-    client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
-    if not client_t:
-        raise RuntimeError("Twilio no configurado para el tenant")
-    _, _, wa_from, _ = twilio_cfg_from_tenant(t)
-    msg = await asyncio.to_thread(
-        client_t.messages.create,
-        from_=wa_from,
-        to=f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164,
-        body=text
-    )
-    return {"sid": msg.sid}
+async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str, category: Optional[str] = None) -> dict:
+    is_utility = str(category or "").strip().lower() == "utility"
+    if is_utility:
+        await reserve_utility_message(tenant_slug)
+    try:
+        t = await fetch_tenant(tenant_slug)
+        provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
+        if provider == "meta_cloud":
+            return await meta_whatsapp_send_text(t, to_e164, text)
+        client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
+        if not client_t:
+            raise RuntimeError("Twilio no configurado para el tenant")
+        _, _, wa_from, _ = twilio_cfg_from_tenant(t)
+        msg = await asyncio.to_thread(
+            client_t.messages.create,
+            from_=wa_from,
+            to=f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164,
+            body=text
+        )
+        return {"sid": msg.sid}
+    except Exception:
+        if is_utility:
+            await release_utility_message(tenant_slug)
+        raise
 
 async def twilio_send_sms(tenant_slug: str, to_e164: str, text: str) -> dict:
     t = await fetch_tenant(tenant_slug)
@@ -1493,6 +1778,34 @@ class AdminResetUsersIn(BaseModel):
 class AuthTokenOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    must_change_password: bool = False
+
+
+class ChangeTemporaryPasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=10, max_length=128)
+
+class OnboardingUpdateIn(BaseModel):
+    step: Optional[int] = Field(default=None, ge=0, le=3)
+    business_name: Optional[str] = Field(default=None, max_length=160)
+    assistant_tone: Optional[str] = Field(default=None, max_length=80)
+    contact_email: Optional[str] = Field(default=None, max_length=254)
+    contact_phone: Optional[str] = Field(default=None, max_length=40)
+    notification_phone: Optional[str] = Field(default=None, max_length=40)
+    whatsapp_business_phone: Optional[str] = Field(default=None, max_length=40)
+    website_type: Optional[str] = None
+    website_url: Optional[str] = Field(default=None, max_length=500)
+    completed: bool = False
+
+class MercadoLibreAnswerIn(BaseModel):
+    question_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=2000)
+
+class MercadoLibreDraftIn(BaseModel):
+    question_id: int = Field(gt=0)
+    question_text: str = Field(min_length=1, max_length=2000)
+    item_title: Optional[str] = Field(default=None, max_length=200)
+    draft_text: Optional[str] = Field(default=None, max_length=2000)
 
 
 class TenantSettingsUpdate(BaseModel):
@@ -1510,7 +1823,8 @@ class TenantSettingsOut(BaseModel):
 class UserCreateIn(BaseModel):
     tenant: str
     email: EmailStr
-    password: str
+    password: Optional[str] = None
+    plan_key: str = "starter_web"
 
 
 class PreRegistrationIn(BaseModel):
@@ -1746,7 +2060,7 @@ async def fetch_user_by_email(email: str) -> Optional[dict]:
         return None
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT id, tenant_slug, email, password_hash, role FROM users WHERE email = :email"),
+            text("SELECT id, tenant_slug, email, password_hash, role, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE email = :email"),
             {"email": email.strip().lower()}
         )).first()
     return dict(row._mapping) if row else None
@@ -1757,7 +2071,7 @@ async def fetch_user_by_id(user_id: int) -> Optional[dict]:
         return None
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT id, tenant_slug, email, password_hash, role FROM users WHERE id = :id"),
+            text("SELECT id, tenant_slug, email, password_hash, role, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE id = :id"),
             {"id": int(user_id)}
         )).first()
     return dict(row._mapping) if row else None
@@ -2193,12 +2507,16 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
     slug = (t or {}).get("slug", "")
     if not slug:
         return []
+    from plan_entitlements import has_feature
+    plan_key = s.get("plan_key") or "starter_web"
+    shopify_entitled = has_feature(plan_key, "shopify")
     now = time.time()
     cached = CATALOG_CACHE.get(slug)
     if cached and (now - cached.get("at", 0)) < CATALOG_TTL_SECONDS:
-        return cached.get("items", []) or []
+        if cached.get("source") != "shopify" or shopify_entitled:
+            return cached.get("items", []) or []
 
-    shopify_available = bool(s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
+    shopify_available = bool(shopify_entitled and s.get("shopify_domain") and (s.get("shopify_storefront_token") or s.get("shopify_admin_token")))
     stripe_available = bool(_tenant_stripe_acct(t))
     selected_source = str(s.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
     # Si la fuente guardada se desconectó, utiliza la única fuente que siga disponible.
@@ -2218,11 +2536,11 @@ async def fetch_catalog_for_tenant(t: dict | None) -> list[dict]:
             items = await fetch_stripe_catalog(t)
         else:
             items = []
-        CATALOG_CACHE[slug] = {"at": now, "items": items}
+        CATALOG_CACHE[slug] = {"at": now, "items": items, "source": selected_source}
         return items
     except Exception as e:
         log.error(f"{selected_source} catalog failed for {slug}: {type(e).__name__}: {e}")
-        return cached.get("items", []) if cached and cached.get("source") == selected_source else []
+        return cached.get("items", []) if cached and cached.get("source") == selected_source and (selected_source != "shopify" or shopify_entitled) else []
 
 def summarize_catalog_for_prompt(items: list[dict], max_items: int = 14, max_desc: int = 120) -> str:
     if not items:
@@ -2608,13 +2926,13 @@ async def options_events():
     return Response(status_code=204)
 
 # ── Chat sin streaming ─────────────────────────────────────────────────
-def generate_answer(messages: list[dict]) -> str:
+async def generate_answer(messages: list[dict], tenant_slug: str = "") -> str:
     if USE_MOCK:
         last = next((m for m in reversed(messages) if m["role"] == "user"), {"content": ""})
         return f"(mock) Recibí: {last['content']}"
     try:
-        resp = client.chat.completions.create(model=OPENAI_MODEL, messages=messages)
-        return resp.choices[0].message.content
+        resp = await tracked_chat_completion(tenant_slug, messages)
+        return resp.choices[0].message.content or ""
     except OpenAIError as e:
         log.error(f"OpenAI error: {e}")
         raise HTTPException(status_code=502, detail="AI service error")
@@ -2640,7 +2958,7 @@ async def chat(input: ChatIn, request: Request, tenant: str = Query(default=""))
     if catalog_summary:
         system_prompt = f"{system_prompt}\n\n{catalog_summary}"
     messages = build_messages_with_history(sid, system_prompt)
-    answer = generate_answer(messages)
+    answer = await generate_answer(messages, tenant)
     add_message(sid, "assistant", answer)
     asyncio.create_task(store_event(tenant or "public", sid, "msg_out", {"text": answer[:MAX_TEXT_LENGTH]}))
     asyncio.create_task(log_message(tenant or "public", sid, "web", "out", answer, author="assistant"))
@@ -2812,6 +3130,13 @@ async def meta_webhook_events(
                             author=from_raw, payload={"message_id": mid, "phone_number_id": phone_number_id},
                         ))
 
+                        ml_approval_reply = await handle_mercadolibre_approval_command(tenant_slug, from_raw, body_txt)
+                        if ml_approval_reply:
+                            add_message(sid, "assistant", ml_approval_reply)
+                            await meta_whatsapp_send_text(t, from_raw, ml_approval_reply)
+                            asyncio.create_task(log_message(tenant_slug, sid, "whatsapp_cloud", "out", ml_approval_reply, author="bot"))
+                            continue
+
                         if is_session_paused(sid):
                             log.info(f"[{rid}] WhatsApp Cloud bot pausado para {sid}")
                             continue
@@ -2828,7 +3153,7 @@ async def meta_webhook_events(
                                 system_prompt = f"{system_prompt}\n\n{catalog_summary}"
                             messages_ctx = build_messages_with_history(sid, system_prompt)
                             try:
-                                answer = generate_answer(messages_ctx)
+                                answer = await generate_answer(messages_ctx, tenant_slug)
                             except Exception as e:
                                 log.warning(f"[{rid}] WhatsApp Cloud LLM error: {e}")
                                 answer = "Gracias por escribir. Te atiendo enseguida."
@@ -3073,7 +3398,7 @@ async def meta_webhook_events(
                     messages_ctx = build_messages_with_history(sid, system_prompt)
                     try:
                         client_rt = client.with_options(timeout=12.0)
-                        resp = client_rt.chat.completions.create(model=OPENAI_MODEL, messages=messages_ctx)
+                        resp = await tracked_chat_completion(tenant_slug, messages_ctx, timeout=12.0)
                         answer = resp.choices[0].message.content or "Gracias por escribir. Te atiendo enseguida."
                     except Exception as e:
                         log.warning(f"[{rid}] meta LLM error: {e}")
@@ -3249,10 +3574,7 @@ async def meta_webhook_events(
                         ]
                         try:
                             client_reply = client.with_options(timeout=10.0)
-                            resp = client_reply.chat.completions.create(
-                                model=OPENAI_MODEL,
-                                messages=reply_messages,
-                            )
+                            resp = await tracked_chat_completion(tenant_slug, reply_messages, timeout=10.0)
                             candidate = (resp.choices[0].message.content or "").strip()
                             if candidate:
                                 public_reply = candidate
@@ -3336,10 +3658,7 @@ async def meta_webhook_events(
                         ]
                         try:
                             client_reply = client.with_options(timeout=10.0)
-                            resp = client_reply.chat.completions.create(
-                                model=OPENAI_MODEL,
-                                messages=reply_messages,
-                            )
+                            resp = await tracked_chat_completion(tenant_slug, reply_messages, timeout=10.0)
                             candidate = (resp.choices[0].message.content or "").strip()
                             if candidate:
                                 public_reply = candidate
@@ -3506,6 +3825,7 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
     messages = build_messages_with_history(sid, system_prompt)
 
     async def event_generator():
+        reservation = None
         try:
             yield sse_event("ok", event="ping")
 
@@ -3925,6 +4245,9 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 return
 
             final_text = ""
+            reservation = await ensure_token_budget(tenant, messages)
+            estimated_input_tokens = reservation["estimated_input"]
+            output_limit = reservation["max_output_tokens"]
             client_rt = client.with_options(timeout=60.0)
             stream = None
             for attempt in range(2):
@@ -3932,7 +4255,9 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                     stream = client_rt.chat.completions.create(
                         model=OPENAI_MODEL,
                         messages=messages,
-                        stream=True
+                        max_tokens=output_limit,
+                        stream=True,
+                        stream_options={"include_usage": True},
                     )
                     break
                 except Exception as e:
@@ -3943,17 +4268,31 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
             if stream is None:
                 raise RuntimeError("No se pudo iniciar stream")
 
+            stream_usage = None
             for chunk in stream:
-                piece = getattr(chunk.choices[0].delta, "content", None)
+                if getattr(chunk, "usage", None):
+                    stream_usage = chunk.usage
+                choices = getattr(chunk, "choices", None) or []
+                piece = getattr(choices[0].delta, "content", None) if choices else None
                 if piece:
                     final_text += piece
                     yield sse_event(json.dumps({"content": piece}), event="delta")
                     await asyncio.sleep(0)
                 if await request.is_disconnected():
+                    if stream_usage:
+                        await settle_token_budget(tenant, reservation, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
+                    else:
+                        await settle_token_budget(tenant, reservation, estimated_input_tokens, rough_token_count(final_text))
+                    reservation = None
                     add_message(sid, "assistant", final_text)
                     asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
                     return
 
+            if stream_usage:
+                await record_token_usage(tenant, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
+            else:
+                await record_token_usage(tenant, estimated_input_tokens, rough_token_count(final_text))
+            reservation = None
             add_message(sid, "assistant", final_text)
             asyncio.create_task(store_event(tenant or "public", sid, "msg_out", {"text": final_text[:MAX_TEXT_LENGTH]}))
             asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
@@ -3984,6 +4323,11 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
             yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
 
         except Exception as e:
+            if reservation is not None:
+                try:
+                    await settle_token_budget(tenant, reservation, 0, 0)
+                except Exception as release_error:
+                    log.error(f"SSE token reservation release failed: {release_error}")
             log.error(f"SSE ERROR: {e}")
             yield sse_event(json.dumps({"error": str(e)}), event="error")
 
@@ -4010,7 +4354,24 @@ async def auth_login(body: LoginIn):
                 )
         except Exception as e:
             log.debug(f"auth login update failed: {e}")
-    return AuthTokenOut(access_token=token)
+    return AuthTokenOut(access_token=token, must_change_password=bool(user.get("must_change_password")))
+
+
+@app.post("/auth/change-password")
+async def auth_change_temporary_password(body: ChangeTemporaryPasswordIn, current = Depends(require_user)):
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    if not verify_password(body.current_password, current.get("password_hash", "")):
+        raise HTTPException(400, "La contraseña temporal actual no es correcta.")
+    if body.current_password == body.new_password:
+        raise HTTPException(400, "La nueva contraseña debe ser diferente.")
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE users SET password_hash = :password_hash,
+                must_change_password = FALSE, updated_at = NOW()
+            WHERE id = :id
+        """), {"password_hash": hash_password(body.new_password), "id": current["id"]})
+    return {"ok": True, "message": "Contraseña actualizada. Ya puedes entrar a Acid Dash."}
 
 
 @app.post("/auth/forgot-password")
@@ -4077,6 +4438,7 @@ async def auth_reset_password(body: ResetPasswordIn):
             text("""
                 UPDATE users
                 SET password_hash = :password_hash,
+                    must_change_password = FALSE,
                     updated_at = NOW()
                 WHERE id = :id
             """),
@@ -4097,6 +4459,98 @@ async def auth_me(current = Depends(require_user)):
             "role": current.get("role"),
         },
         "tenant": sanitize_public_data(tenant),
+        "plan": (tenant or {}).get("settings", {}).get("plan_key", "starter_web"),
+        "plan_origin": (tenant or {}).get("settings", {}).get("signup_source"),
+        "onboarding_complete": (tenant or {}).get("settings", {}).get("onboarding_complete", True),
+        "onboarding_step": (tenant or {}).get("settings", {}).get("onboarding_step", 0),
+        "onboarding": (tenant or {}).get("settings", {}).get("onboarding", {}),
+    }
+
+
+@app.post("/auth/onboarding")
+async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user)):
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = (tenant.get("settings") or {}).copy()
+    onboarding = (settings.get("onboarding") or {}).copy()
+    updates = body.model_dump(exclude_unset=True)
+    completed = bool(updates.pop("completed", False))
+    step = updates.pop("step", None)
+    website_type = updates.get("website_type")
+    if updates.get("contact_email") and not is_email(str(updates["contact_email"])):
+        raise HTTPException(400, "El correo de contacto no es válido.")
+    if website_type and website_type not in {"existing", "build_with_acidia", "later"}:
+        raise HTTPException(400, "Opción de sitio web inválida.")
+    if step is not None:
+        settings["onboarding_step"] = step
+    for key, value in updates.items():
+        if value is not None:
+            onboarding[key] = value.strip() if isinstance(value, str) else value
+    settings["onboarding"] = onboarding
+    if onboarding.get("business_name"):
+        settings["brand_name"] = onboarding["business_name"]
+    if onboarding.get("assistant_tone"):
+        settings["tone"] = onboarding["assistant_tone"]
+    if onboarding.get("contact_email"):
+        settings["contact_email"] = onboarding["contact_email"]
+    if onboarding.get("contact_phone"):
+        settings["contact_phone"] = onboarding["contact_phone"]
+    if onboarding.get("notification_phone"):
+        settings["orders_notify_phone"] = onboarding["notification_phone"]
+    if onboarding.get("whatsapp_business_phone"):
+        settings["whatsapp_number"] = onboarding["whatsapp_business_phone"]
+    if website_type == "existing" and onboarding.get("website_url"):
+        settings["website"] = onboarding["website_url"]
+    if completed:
+        settings["onboarding_complete"] = True
+        settings["onboarding_completed_at"] = datetime.now(timezone.utc).isoformat()
+    notify_website_request = website_type == "build_with_acidia" and completed and not onboarding.get("website_request_notified")
+    if notify_website_request:
+        onboarding["website_request_notified"] = True
+        settings["onboarding"] = onboarding
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenants
+            SET name = COALESCE(:name, name), settings = CAST(:settings AS JSONB), updated_at = NOW()
+            WHERE slug = :slug
+        """), {
+            "name": onboarding.get("business_name"),
+            "settings": json.dumps(settings),
+            "slug": current["tenant_slug"],
+        })
+        if notify_website_request:
+            await conn.execute(text("""
+                INSERT INTO events (tenant_slug, session_id, type, payload)
+                VALUES (:tenant, :sid, 'website_build_request', CAST(:payload AS JSONB))
+            """), {
+                "tenant": current["tenant_slug"],
+                "sid": f"onboarding:{current['tenant_slug']}",
+                "payload": json.dumps({
+                    "business_name": onboarding.get("business_name") or tenant.get("name"),
+                    "contact_email": onboarding.get("contact_email") or current.get("email"),
+                    "contact_phone": onboarding.get("contact_phone"),
+                    "website_url": onboarding.get("website_url"),
+                }),
+            })
+    if notify_website_request:
+        await send_email_notification(
+            to_email=ADMIN_EMAIL,
+            subject=f"Solicitud de sitio web AcidIA: {tenant.get('name')}",
+            body=f"El cliente {tenant.get('name')} ({current.get('email')}) solicitó que AcidIA desarrolle su sitio web.\nURL actual: {onboarding.get('website_url') or 'No proporcionada'}",
+        )
+        await send_email_notification(
+            to_email=(onboarding.get("contact_email") or current.get("email") or "").strip(),
+            subject="Recibimos tu solicitud de sitio web - AcidIA",
+            body=f"Hola, recibimos tu solicitud para desarrollar el sitio web de {onboarding.get('business_name') or tenant.get('name')}. El equipo de AcidIA se pondrá en contacto contigo para coordinar los siguientes pasos.",
+        )
+    return {
+        "ok": True,
+        "onboarding_complete": bool(settings.get("onboarding_complete", False)),
+        "onboarding_step": settings.get("onboarding_step", 0),
+        "onboarding": onboarding,
     }
 
 
@@ -6776,6 +7230,14 @@ async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default=
     asyncio.create_task(store_event(tenant or "public", sid, "wa_in", {"from": from_raw, "text": body_txt}))
     asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "in", body_txt, author=from_raw))
 
+    ml_approval_reply = await handle_mercadolibre_approval_command(tenant or "public", from_raw, body_txt)
+    if ml_approval_reply:
+        add_message(sid, "assistant", ml_approval_reply)
+        asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", ml_approval_reply, author="bot"))
+        twiml = MessagingResponse()
+        twiml.message(ml_approval_reply)
+        return Response(str(twiml), media_type="application/xml")
+
     if t and not tenant_bot_enabled(t):
         off_msg = ((t.get("settings") or {}).get("bot_off_message") or "El asistente está en pausa. Escríbenos directamente por WhatsApp al enlace habitual.")
         add_message(sid, "assistant", off_msg)
@@ -6821,7 +7283,7 @@ async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default=
     if catalog_summary:
         system_prompt = f"{system_prompt}\n\n{catalog_summary}"
     messages = build_messages_with_history(sid, system_prompt)
-    answer = generate_answer(messages)
+    answer = await generate_answer(messages, tenant)
 
     # Si el bot mencionó algún producto del catálogo, adjuntar detalles como texto
     if catalog_items:
@@ -7397,7 +7859,7 @@ async def _pop_shopify_state(state: str) -> tuple[str, float] | None:
     return None
 
 @app.get("/v1/admin/shopify/oauth/start")
-async def shopify_oauth_start(shop: str = Query(...), current = Depends(require_user)):
+async def shopify_oauth_start(shop: str = Query(...), current = Depends(require_feature("shopify"))):
     """Inicia el flujo OAuth de Shopify. Devuelve la URL de autorización."""
     if not SHOPIFY_CLIENT_ID:
         raise HTTPException(500, "SHOPIFY_CLIENT_ID no configurado en el servidor.")
@@ -7458,6 +7920,11 @@ async def shopify_oauth_callback(
     if not entry:
         raise HTTPException(400, "State inválido o expirado. Intenta de nuevo.")
     tenant_slug, issued_at = entry
+    callback_tenant = await fetch_tenant(tenant_slug)
+    callback_settings = (callback_tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not callback_tenant or not has_feature(callback_settings.get("plan_key") or "starter_web", "shopify"):
+        raise HTTPException(403, "Shopify no está incluido en el paquete de este tenant.")
     if time.time() - issued_at > 600:
         raise HTTPException(400, "State expirado. Intenta de nuevo.")
 
@@ -7511,8 +7978,26 @@ async def shopify_oauth_callback(
     return RedirectResponse(url=f"{frontend_url}/dashboard?shopify_connected=true&shop={shop_name}")
 
 
+@app.get("/v1/admin/shopify/status")
+async def shopify_status(current = Depends(require_feature("shopify"))):
+    """Devuelve únicamente el estado público de conexión, nunca credenciales."""
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = tenant.get("settings") or {}
+    connected = bool(
+        settings.get("shopify_domain")
+        and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token"))
+    )
+    return {
+        "connected": connected,
+        "domain": settings.get("shopify_domain") if connected else None,
+        "shop_name": settings.get("shopify_shop_name") if connected else None,
+    }
+
+
 @app.post("/v1/admin/shopify/connect")
-async def shopify_connect(body: dict, current = Depends(require_user)):
+async def shopify_connect(body: dict, current = Depends(require_feature("shopify"))):
     """
     Guarda y valida las credenciales de Shopify.
     Soporta Admin token (shopify_admin_token) o Storefront token (shopify_storefront_token).
@@ -7590,7 +8075,7 @@ async def shopify_connect(body: dict, current = Depends(require_user)):
 
 
 @app.delete("/v1/admin/shopify/disconnect")
-async def shopify_disconnect(current = Depends(require_user)):
+async def shopify_disconnect(current = Depends(require_feature("shopify"))):
     """Desconecta la integración de Shopify."""
     tenant_slug = current["tenant_slug"]
     CATALOG_CACHE.pop(tenant_slug, None)
@@ -7604,7 +8089,7 @@ async def shopify_disconnect(current = Depends(require_user)):
 
 
 @app.get("/v1/admin/shopify/products")
-async def shopify_list_products(current = Depends(require_user)):
+async def shopify_list_products(current = Depends(require_feature("shopify"))):
     """Retorna los productos de Shopify para previsualizar la conexión."""
     tenant_slug = current["tenant_slug"]
     t = await fetch_tenant(tenant_slug)
@@ -7624,6 +8109,283 @@ async def shopify_list_products(current = Depends(require_user)):
 
 
 
+# ── Mercado Libre: OAuth, preguntas y respuestas ──────────────────────
+async def _mercadolibre_access_token(tenant_slug: str) -> tuple[dict, str]:
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = (tenant.get("settings") or {}).copy()
+    from plan_entitlements import has_feature
+    if not has_feature(settings.get("plan_key") or "starter_web", "mercadolibre"):
+        raise HTTPException(403, "Mercado Libre no está incluido en el paquete de este tenant.")
+    access_token = (settings.get("mercadolibre_access_token") or "").strip()
+    refresh_token = (settings.get("mercadolibre_refresh_token") or "").strip()
+    expires_at = settings.get("mercadolibre_expires_at")
+    if not refresh_token:
+        raise HTTPException(400, "Mercado Libre no está conectado.")
+    try:
+        expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")) if expires_at else datetime.min.replace(tzinfo=timezone.utc)
+    except Exception:
+        expiry = datetime.min.replace(tzinfo=timezone.utc)
+    if not access_token or expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
+        if not MERCADOLIBRE_CLIENT_ID or not MERCADOLIBRE_CLIENT_SECRET:
+            raise HTTPException(503, "Credenciales OAuth de Mercado Libre no configuradas.")
+        async with httpx.AsyncClient(timeout=15.0) as cx:
+            response = await cx.post("https://api.mercadolibre.com/oauth/token", data={
+                "grant_type": "refresh_token",
+                "client_id": MERCADOLIBRE_CLIENT_ID,
+                "client_secret": MERCADOLIBRE_CLIENT_SECRET,
+                "refresh_token": refresh_token,
+            })
+        if response.status_code >= 400:
+            log.error("Mercado Libre token refresh failed tenant=%s status=%s", tenant_slug, response.status_code)
+            raise HTTPException(502, "No se pudo renovar la conexión con Mercado Libre.")
+        token_data = response.json()
+        settings.update({
+            "mercadolibre_access_token": token_data.get("access_token", ""),
+            "mercadolibre_refresh_token": token_data.get("refresh_token") or refresh_token,
+            "mercadolibre_expires_at": (datetime.now(timezone.utc) + timedelta(seconds=int(token_data.get("expires_in") or 21600))).isoformat(),
+        })
+        await merge_tenant_settings(tenant_slug, {
+            "mercadolibre_access_token": settings["mercadolibre_access_token"],
+            "mercadolibre_refresh_token": settings["mercadolibre_refresh_token"],
+            "mercadolibre_expires_at": settings["mercadolibre_expires_at"],
+        })
+        access_token = settings["mercadolibre_access_token"]
+    return tenant, access_token
+
+
+@app.get("/v1/admin/mercadolibre/connect")
+async def mercadolibre_connect(current=Depends(require_feature("mercadolibre"))):
+    if not MERCADOLIBRE_CLIENT_ID:
+        raise HTTPException(503, "MERCADOLIBRE_CLIENT_ID no está configurado.")
+    redirect_uri = MERCADOLIBRE_REDIRECT_URI or (
+        os.getenv("BACKEND_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/") + "/v1/admin/mercadolibre/callback"
+    )
+    if not redirect_uri.startswith("https://"):
+        raise HTTPException(503, "Configura MERCADOLIBRE_REDIRECT_URI con la URL HTTPS pública del callback.")
+    state = jwt.encode({
+        "tenant": current["tenant_slug"],
+        "purpose": "mercadolibre_oauth",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }, AUTH_SECRET, algorithm="HS256")
+    auth_url = (
+        "https://auth.mercadolibre.com.mx/authorization"
+        f"?response_type=code&client_id={quote_plus(MERCADOLIBRE_CLIENT_ID)}"
+        f"&redirect_uri={quote_plus(redirect_uri)}&state={quote_plus(state)}"
+    )
+    return {"auth_url": auth_url}
+
+
+@app.get("/v1/admin/mercadolibre/callback")
+async def mercadolibre_callback(code: str = Query(...), state: str = Query(...)):
+    from starlette.responses import RedirectResponse
+    try:
+        claims = jwt.decode(state, AUTH_SECRET, algorithms=["HS256"])
+        tenant_slug = claims.get("tenant", "")
+        if claims.get("purpose") != "mercadolibre_oauth" or not valid_slug(tenant_slug):
+            raise ValueError("invalid state")
+    except Exception:
+        raise HTTPException(400, "Estado OAuth de Mercado Libre inválido o expirado.")
+    callback_tenant = await fetch_tenant(tenant_slug)
+    callback_settings = (callback_tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not callback_tenant or not has_feature(callback_settings.get("plan_key") or "starter_web", "mercadolibre"):
+        raise HTTPException(403, "Mercado Libre no está incluido en el paquete de este tenant.")
+    if not MERCADOLIBRE_CLIENT_ID or not MERCADOLIBRE_CLIENT_SECRET:
+        raise HTTPException(503, "Credenciales OAuth de Mercado Libre no configuradas.")
+    redirect_uri = MERCADOLIBRE_REDIRECT_URI or (
+        os.getenv("BACKEND_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/") + "/v1/admin/mercadolibre/callback"
+    )
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.post("https://api.mercadolibre.com/oauth/token", data={
+            "grant_type": "authorization_code",
+            "client_id": MERCADOLIBRE_CLIENT_ID,
+            "client_secret": MERCADOLIBRE_CLIENT_SECRET,
+            "code": code,
+            "redirect_uri": redirect_uri,
+        })
+    if response.status_code >= 400:
+        log.error("Mercado Libre OAuth exchange failed status=%s", response.status_code)
+        return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_error=oauth_failed")
+    token_data = response.json()
+    access_token = token_data.get("access_token", "")
+    if not access_token:
+        return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_error=missing_token")
+    async with httpx.AsyncClient(timeout=10.0) as cx:
+        user_response = await cx.get("https://api.mercadolibre.com/users/me", headers={"Authorization": f"Bearer {access_token}"})
+    user_data = user_response.json() if user_response.status_code < 400 else {}
+    await merge_tenant_settings(tenant_slug, {
+        "mercadolibre_access_token": access_token,
+        "mercadolibre_refresh_token": token_data.get("refresh_token", ""),
+        "mercadolibre_expires_at": (datetime.now(timezone.utc) + timedelta(seconds=int(token_data.get("expires_in") or 21600))).isoformat(),
+        "mercadolibre_user_id": token_data.get("user_id") or user_data.get("id"),
+        "mercadolibre_nickname": user_data.get("nickname", ""),
+        "mercadolibre_site_id": user_data.get("site_id", "MLM"),
+    })
+    return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_connected=true")
+
+
+@app.get("/v1/admin/mercadolibre/status")
+async def mercadolibre_status(current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    return {
+        "connected": bool(settings.get("mercadolibre_refresh_token")),
+        "nickname": settings.get("mercadolibre_nickname", ""),
+        "user_id": settings.get("mercadolibre_user_id"),
+        "site_id": settings.get("mercadolibre_site_id", "MLM"),
+    }
+
+
+@app.post("/v1/admin/mercadolibre/disconnect")
+async def mercadolibre_disconnect(current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    keys = [
+        "mercadolibre_access_token", "mercadolibre_refresh_token", "mercadolibre_expires_at",
+        "mercadolibre_user_id", "mercadolibre_nickname", "mercadolibre_site_id",
+    ]
+    await merge_tenant_settings(current["tenant_slug"], {key: None for key in keys})
+    return {"ok": True}
+
+
+@app.get("/v1/admin/mercadolibre/questions")
+async def mercadolibre_questions(current=Depends(require_feature("mercadolibre"))):
+    tenant, access_token = await _mercadolibre_access_token(current["tenant_slug"])
+    settings = (tenant.get("settings") or {})
+    seller_id = settings.get("mercadolibre_user_id")
+    if not seller_id:
+        raise HTTPException(400, "No se pudo identificar la cuenta vendedora de Mercado Libre.")
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.get(
+            "https://api.mercadolibre.com/questions/search",
+            params={"seller_id": seller_id, "status": "UNANSWERED", "sort_fields": "date_created", "sort_types": "DESC"},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+    if response.status_code >= 400:
+        log.error("Mercado Libre questions failed tenant=%s status=%s", current["tenant_slug"], response.status_code)
+        raise HTTPException(502, "No se pudieron consultar las preguntas de Mercado Libre.")
+    return response.json()
+
+
+async def _publish_mercadolibre_answer(tenant_slug: str, question_id: int, answer_text: str) -> dict:
+    _, access_token = await _mercadolibre_access_token(tenant_slug)
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.post(
+            "https://api.mercadolibre.com/answers",
+            json={"question_id": question_id, "text": answer_text},
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        )
+    if response.status_code >= 400:
+        log.warning("Mercado Libre answer failed tenant=%s status=%s", tenant_slug, response.status_code)
+        raise HTTPException(502, "Mercado Libre no aceptó la respuesta.")
+    return response.json()
+
+
+async def handle_mercadolibre_approval_command(tenant_slug: str, from_number: str, message: str) -> Optional[str]:
+    match = re.fullmatch(r"\s*(APROBAR|RECHAZAR)\s+(\d+)\s*", message or "", flags=re.IGNORECASE)
+    if not match or not db_engine:
+        return None
+    tenant = await fetch_tenant(tenant_slug)
+    settings = (tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not tenant or not has_feature(settings.get("plan_key") or "starter_web", "mercadolibre"):
+        return "Mercado Libre no está incluido en el paquete de este negocio."
+    onboarding = settings.get("onboarding") or {}
+    authorized_phone = onboarding.get("notification_phone") or settings.get("orders_notify_phone") or settings.get("contact_phone")
+    if not authorized_phone or norm_phone(str(authorized_phone)) != norm_phone(from_number):
+        return "Este número no está autorizado para aprobar respuestas de Mercado Libre."
+    action = match.group(1).upper()
+    pending_id = int(match.group(2))
+    if action == "RECHAZAR":
+        async with db_engine.begin() as conn:
+            result = await conn.execute(text("""
+                UPDATE mercadolibre_pending_answers
+                SET status = 'rejected'
+                WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+                RETURNING id
+            """), {"id": pending_id, "tenant": tenant_slug})
+        return f"Respuesta {pending_id} rechazada. No se publicó en Mercado Libre." if result.fetchone() else "Esta solicitud ya fue procesada."
+
+    async with db_engine.begin() as conn:
+        row = (await conn.execute(text("""
+            UPDATE mercadolibre_pending_answers
+            SET status = 'processing'
+            WHERE id = :id AND tenant_slug = :tenant AND status = 'pending'
+            RETURNING question_id, draft_text
+        """), {"id": pending_id, "tenant": tenant_slug})).first()
+    if not row:
+        return "Esta solicitud ya fue procesada o no existe."
+    try:
+        await _publish_mercadolibre_answer(tenant_slug, int(row.question_id), str(row.draft_text))
+    except Exception:
+        async with db_engine.begin() as conn:
+            await conn.execute(text("""
+                UPDATE mercadolibre_pending_answers
+                SET status = 'pending'
+                WHERE id = :id AND tenant_slug = :tenant AND status = 'processing'
+            """), {"id": pending_id, "tenant": tenant_slug})
+        raise
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE mercadolibre_pending_answers
+            SET status = 'approved', approved_at = NOW()
+            WHERE id = :id AND tenant_slug = :tenant AND status = 'processing'
+        """), {"id": pending_id, "tenant": tenant_slug})
+    return f"Respuesta {pending_id} publicada correctamente en Mercado Libre."
+
+
+@app.post("/v1/admin/mercadolibre/draft")
+async def mercadolibre_create_draft(body: MercadoLibreDraftIn, current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    onboarding = settings.get("onboarding") or {}
+    target_phone = onboarding.get("notification_phone") or settings.get("orders_notify_phone") or settings.get("contact_phone")
+    if not target_phone:
+        raise HTTPException(400, "Configura primero el número de notificaciones en tu perfil de negocio.")
+    draft_text = (body.draft_text or "").strip()
+    if not draft_text:
+        messages = [
+            {"role": "system", "content": "Redacta una respuesta breve, clara y útil para una pregunta de comprador en Mercado Libre. No inventes disponibilidad, garantías, precios ni condiciones. Si falta información, indica que el vendedor confirmará el dato."},
+            {"role": "user", "content": f"Producto: {body.item_title or 'No especificado'}\nPregunta: {body.question_text}\nRedacta solo la respuesta propuesta."},
+        ]
+        response = await tracked_chat_completion(current["tenant_slug"], messages)
+        draft_text = (response.choices[0].message.content or "").strip()
+    if not draft_text:
+        raise HTTPException(502, "No se pudo generar una propuesta de respuesta.")
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    async with db_engine.begin() as conn:
+        row = (await conn.execute(text("""
+            INSERT INTO mercadolibre_pending_answers
+                (tenant_slug, question_id, question_text, draft_text, status)
+            VALUES (:tenant, :question_id, :question_text, :draft_text, 'pending')
+            ON CONFLICT (tenant_slug, question_id) DO UPDATE SET
+                question_text = EXCLUDED.question_text,
+                draft_text = EXCLUDED.draft_text,
+                status = 'pending',
+                created_at = NOW(),
+                approved_at = NULL
+            WHERE mercadolibre_pending_answers.status != 'approved'
+            RETURNING id
+        """), {
+            "tenant": current["tenant_slug"],
+            "question_id": body.question_id,
+            "question_text": body.question_text,
+            "draft_text": draft_text,
+        })).first()
+    if not row:
+        raise HTTPException(409, "Esta pregunta ya fue respondida y aprobada.")
+    approval_message = (
+        f"AcidIA · Mercado Libre\nPregunta: {body.question_text}\n\n"
+        f"Respuesta propuesta:\n{draft_text}\n\n"
+        f"Responde APROBAR {row.id} para publicarla o RECHAZAR {row.id} para descartarla."
+    )
+    await twilio_send_whatsapp(current["tenant_slug"], str(target_phone), approval_message, category="utility")
+    return {"ok": True, "pending_answer_id": row.id, "draft_text": draft_text, "sent_to": target_phone}
+
+
 # ── Catálogo interno administrado por AcidIA (Stripe Connect) ──────────
 STRIPE_CATALOG_MAX_PRODUCTS = 20
 
@@ -7636,7 +8398,12 @@ async def _get_current_stripe_catalog_context(current: dict):
     acct = _tenant_stripe_acct(tenant)
     if not acct:
         raise HTTPException(409, "Conecta Stripe antes de administrar tu catálogo.")
-    return tenant, acct
+    from plan_entitlements import get_limit
+    plan_key = (tenant.get("settings") or {}).get("plan_key") or "starter_web"
+    product_limit = get_limit(plan_key, "catalog_products")
+    if product_limit <= 0:
+        raise HTTPException(403, "El catálogo no está incluido en tu paquete.")
+    return tenant, acct, product_limit
 
 
 def _stripe_catalog_product_payload(product, acct: str) -> dict:
@@ -7670,13 +8437,13 @@ def _stripe_catalog_active_products(acct: str):
 
 @app.get("/v1/admin/catalog/products")
 async def stripe_catalog_list(current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, product_limit = await _get_current_stripe_catalog_context(current)
     try:
         products = _stripe_catalog_active_products(acct)
         return {
             "products": [_stripe_catalog_product_payload(p, acct) for p in products],
             "total": len(products),
-            "limit": STRIPE_CATALOG_MAX_PRODUCTS,
+            "limit": product_limit,
             "source": "stripe",
         }
     except Exception as e:
@@ -7686,7 +8453,7 @@ async def stripe_catalog_list(current=Depends(require_user)):
 
 @app.post("/v1/admin/catalog/products")
 async def stripe_catalog_create(body: dict, current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, product_limit = await _get_current_stripe_catalog_context(current)
     name = str(body.get("name") or "").strip()
     description = str(body.get("description") or "").strip()
     image = str(body.get("image") or "").strip()
@@ -7705,8 +8472,8 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
         raise HTTPException(400, "La imagen debe ser una URL HTTP o HTTPS.")
     try:
         active_products = _stripe_catalog_active_products(acct)
-        if len(active_products) >= STRIPE_CATALOG_MAX_PRODUCTS:
-            raise HTTPException(409, f"El catálogo admite hasta {STRIPE_CATALOG_MAX_PRODUCTS} productos activos.")
+        if len(active_products) >= product_limit:
+            raise HTTPException(409, f"Tu paquete admite hasta {product_limit} productos activos.")
         product_args = {"name": name, "description": description, "metadata": {"acidia_managed": "true", "tenant_slug": tenant["slug"]}, "stripe_account": acct}
         if image:
             product_args["images"] = [image]
@@ -7719,7 +8486,7 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
         )
         product = stripe.Product.modify(product.id, default_price=price.id, stripe_account=acct)
         CATALOG_CACHE.pop(tenant["slug"], None)
-        return {"product": _stripe_catalog_product_payload(product, acct), "total": len(active_products) + 1, "limit": STRIPE_CATALOG_MAX_PRODUCTS}
+        return {"product": _stripe_catalog_product_payload(product, acct), "total": len(active_products) + 1, "limit": product_limit}
     except HTTPException:
         raise
     except Exception as e:
@@ -7729,7 +8496,7 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
 
 @app.put("/v1/admin/catalog/products/{product_id}")
 async def stripe_catalog_update(product_id: str, body: dict, current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, _ = await _get_current_stripe_catalog_context(current)
     name = str(body.get("name") or "").strip()
     description = str(body.get("description") or "").strip()
     image = str(body.get("image") or "").strip()
@@ -7788,6 +8555,10 @@ async def stripe_catalog_set_source(body: dict, current=Depends(require_user)):
     if source not in ("stripe", "shopify"):
         raise HTTPException(400, "La fuente debe ser stripe o shopify.")
     settings = tenant.get("settings") or {}
+    if source == "shopify":
+        from plan_entitlements import has_feature
+        if not has_feature(settings.get("plan_key") or "starter_web", "shopify"):
+            raise HTTPException(403, "Shopify no está incluido en tu paquete.")
     if source == "stripe" and not _tenant_stripe_acct(tenant):
         raise HTTPException(409, "Conecta Stripe antes de seleccionar este catálogo.")
     if source == "shopify" and not (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token"))):
@@ -7803,9 +8574,13 @@ async def stripe_catalog_get_source(current=Depends(require_user)):
     if not tenant:
         raise HTTPException(404, "Tenant no encontrado")
     settings = tenant.get("settings") or {}
-    shopify_available = bool(settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
+    from plan_entitlements import has_feature
+    shopify_entitled = has_feature(settings.get("plan_key") or "starter_web", "shopify")
+    shopify_available = bool(shopify_entitled and settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))
     stripe_available = bool(_tenant_stripe_acct(tenant))
     source = str(settings.get("catalog_source") or ("shopify" if shopify_available else "stripe")).lower()
+    if source == "shopify" and not shopify_entitled:
+        source = "stripe"
     if source == "shopify" and not shopify_available and stripe_available:
         source = "stripe"
     elif source == "stripe" and not stripe_available and shopify_available:
@@ -7875,9 +8650,13 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
     if not secret:
         log.warning(f"[shopify-webhook] tenant={tenant} sin shopify_webhook_secret")
         raise HTTPException(500, "Webhook secret no configurado para este tenant")
-    if hmac_header and not _verify_shopify_hmac(raw, hmac_header, secret):
-        log.warning(f"[shopify-webhook] firma inválida para tenant={tenant}")
+    if not hmac_header or not _verify_shopify_hmac(raw, hmac_header, secret):
+        log.warning(f"[shopify-webhook] firma ausente o inválida para tenant={tenant}")
         raise HTTPException(403, "Invalid HMAC signature")
+
+    from plan_entitlements import has_feature
+    if not has_feature((t.get("settings") or {}).get("plan_key") or "starter_web", "shopify"):
+        return {"ok": True, "ignored": "shopify_not_included_in_plan"}
 
     try:
         order = json.loads(raw)
@@ -7945,7 +8724,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
             f"¿Tienes alguna pregunta? Responde este mensaje y te ayudamos."
         )
         try:
-            await twilio_send_whatsapp(tenant, f"+{customer_phone}", msg_customer)
+            await twilio_send_whatsapp(tenant, f"+{customer_phone}", msg_customer, category="utility")
             asyncio.create_task(store_event(tenant, f"shopify:{order_number}", "shopify_order_wa_out", {"to": customer_phone, "order_number": order_number}))
             asyncio.create_task(log_message(tenant, f"shopify:{order_number}", "whatsapp", "out", msg_customer, author="bot"))
             result["customer_notified"] = True
@@ -7964,7 +8743,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
 
 
 @app.get("/v1/admin/shopify/order-webhook-url")
-async def shopify_order_webhook_url(current = Depends(require_user)):
+async def shopify_order_webhook_url(current = Depends(require_feature("shopify"))):
     """Devuelve la URL del webhook de órdenes de Shopify y las instrucciones de configuración."""
     tenant_slug = current["tenant_slug"]
     backend_url = os.getenv("BACKEND_URL", "https://acidia.app")
@@ -8130,15 +8909,14 @@ def normalize_website_url(raw: Optional[str]) -> Optional[str]:
 
 async def send_email_notification(to_email: str, subject: str, body: str):
     """Envía un email de notificación usando Resend"""
-    if not RESEND_API_KEY:
-        log.warning(f"[EMAIL] Resend no configurado. Email no enviado a: {to_email}")
+    if not RESEND_API_KEY or not RESEND_FROM_EMAIL:
+        log.warning(f"[EMAIL] Resend o RESEND_FROM_EMAIL no configurado. Email no enviado a: {to_email}")
         log.info(f"[EMAIL] Subject: {subject}")
-        log.info(f"[EMAIL] Body:\n{body}")
         return
 
     try:
         params = {
-            "from": "Acid IA <noreply@acidia.app>",
+            "from": RESEND_FROM_EMAIL,
             "to": [to_email],
             "subject": subject,
             "html": body.replace("\n", "<br>"),
@@ -8148,9 +8926,8 @@ async def send_email_notification(to_email: str, subject: str, body: str):
         log.info(f"[EMAIL] Enviado exitosamente a {to_email} - ID: {response.get('id')}")
     except Exception as e:
         log.error(f"[EMAIL] Error enviando a {to_email}: {e}")
-        # Log el contenido por si falla
+        # Nunca registrar el contenido: puede incluir contraseñas temporales o datos personales.
         log.info(f"[EMAIL] Subject: {subject}")
-        log.info(f"[EMAIL] Body:\n{body}")
 
 
 async def process_new_tenant_from_payment(
@@ -8178,6 +8955,7 @@ async def process_new_tenant_from_payment(
                            whatsapp_number, website, plan
                     FROM pre_registrations
                     WHERE id = :id AND status != 'completed'
+                    FOR UPDATE
                 """),
                 {"id": registration_id}
             )
@@ -8188,6 +8966,9 @@ async def process_new_tenant_from_payment(
                 return
 
             full_name, phone, email, business_name, business_slug, whatsapp, website, plan = prereg
+            canonical_plan = normalize_plan_key(plan)
+            if not canonical_plan:
+                raise ValueError(f"Plan inválido en pre-registro: {plan}")
 
             # 2. Crear el tenant
             await conn.execute(
@@ -8202,7 +8983,11 @@ async def process_new_tenant_from_payment(
                     "whatsapp": whatsapp,
                     "settings": json.dumps({
                         "brand_name": business_name,
-                        "plan": plan,
+                        "plan": canonical_plan,
+                        "plan_key": canonical_plan,
+                        "signup_source": "purchase",
+                        "onboarding_complete": False,
+                        "onboarding_step": 0,
                         "stripe_customer_id": stripe_customer_id,
                         "stripe_subscription_id": stripe_subscription_id,
                         "contact_name": full_name,
@@ -8219,8 +9004,8 @@ async def process_new_tenant_from_payment(
 
             result = await conn.execute(
                 text("""
-                    INSERT INTO users (tenant_slug, email, password_hash, role)
-                    VALUES (:tenant_slug, :email, :password_hash, :role)
+                    INSERT INTO users (tenant_slug, email, password_hash, role, must_change_password)
+                    VALUES (:tenant_slug, :email, :password_hash, :role, TRUE)
                     ON CONFLICT (email) DO NOTHING
                     RETURNING id
                 """),
@@ -8233,6 +9018,8 @@ async def process_new_tenant_from_payment(
             )
             user_row = result.fetchone()
             user_id = user_row[0] if user_row else None
+            if not user_id:
+                raise ValueError("El correo ya tiene una cuenta; no se puede completar el alta de forma segura.")
 
             # 4. Actualizar pre-registro como completado
             await conn.execute(
@@ -8255,13 +9042,13 @@ async def process_new_tenant_from_payment(
         # 5. Enviar emails de notificación
         # Email al cliente
         customer_email_body = f"""
-¡Bienvenido a ZIA!
+¡Bienvenido a AcidIA!
 
 Hola {full_name},
 
 Tu cuenta ha sido creada exitosamente. Aquí están tus credenciales de acceso:
 
-URL: https://acidia.app/login
+URL: {SITE_URL}/login
 Email: {email}
 Password temporal: {temp_password}
 Tenant/Negocio: {business_slug}
@@ -8269,30 +9056,30 @@ Tenant/Negocio: {business_slug}
 Por favor, cambia tu contraseña después del primer inicio de sesión.
 
 Próximos pasos:
-1. Inicia sesión en https://acidia.app/login
+1. Inicia sesión en {SITE_URL}/login
 2. Ve a la sección "Integraciones"
 3. Conecta tu página de Facebook/Instagram
 4. Configura tu WhatsApp en la configuración
 5. Personaliza el prompt base de tu asistente IA
 
-Plan contratado: {plan.capitalize()}
+Plan contratado: {get_plan_definition(canonical_plan)['name']}
 
-¡Gracias por confiar en ZIA!
+¡Gracias por confiar en AcidIA!
 
 Saludos,
-El equipo de ZIA
+El equipo de AcidIA
 """
 
         await send_email_notification(
             to_email=email,
-            subject="¡Bienvenido a ZIA! - Credenciales de acceso",
+            subject="¡Bienvenido a AcidIA! - Credenciales de acceso",
             body=customer_email_body
         )
 
         # Email a nosotros (administradores)
-        admin_email = "info@acidia.app"  # Cambiar por tu email
+        admin_email = ADMIN_EMAIL
         admin_email_body = f"""
-Nuevo cliente registrado en ZIA
+Nuevo cliente registrado en AcidIA
 
 Detalles del cliente:
 - Nombre: {full_name}
@@ -8302,7 +9089,7 @@ Detalles del cliente:
 - Slug: {business_slug}
 - WhatsApp: {whatsapp or 'No proporcionado'}
 - Website: {website or 'No proporcionado'}
-- Plan: {plan.capitalize()}
+- Paquete: {get_plan_definition(canonical_plan)['name']}
 
 Stripe:
 - Session ID: {stripe_session_id}
@@ -8315,7 +9102,7 @@ User ID: {user_id}
 
         await send_email_notification(
             to_email=admin_email,
-            subject=f"Nuevo cliente: {business_name} ({plan})",
+            subject=f"Nuevo cliente AcidIA: {business_name} ({canonical_plan})",
             body=admin_email_body
         )
 
@@ -8325,6 +9112,7 @@ User ID: {user_id}
         log.error(f"Error procesando nuevo tenant: {e}")
         import traceback
         traceback.print_exc()
+        raise
 
 
 async def mark_pre_registration_payment_issue(
@@ -8453,11 +9241,11 @@ async def create_pre_registration(body: PreRegistrationIn):
     direct_price_id = (body.price_id or "").strip()
 
     # Validar que el plan sea válido
+    canonical_plan = normalize_plan_key(body.plan)
     if body.plan == "cart":
-        if not cart_line_items:
-            raise HTTPException(400, "El carrito no tiene productos válidos")
-    elif not direct_price_id and body.plan not in _PLATFORM_PLAN_CENTS:
-        raise HTTPException(400, f"Plan inválido. Debe ser uno de: {', '.join(_PLATFORM_PLAN_CENTS)}")
+        raise HTTPException(400, "El registro de clientes acepta únicamente los paquetes Starter Web y E-commerce.")
+    if canonical_plan is None:
+        raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
 
     # Verificar que el slug no esté ya en uso
     async with db_engine.begin() as conn:
@@ -8479,6 +9267,11 @@ async def create_pre_registration(body: PreRegistrationIn):
                 if not result.fetchone():
                     break
                 counter += 1
+
+        # El correo es único a nivel de plataforma; evitar cobrar antes de detectar duplicados.
+        result = await conn.execute(text("SELECT id FROM users WHERE email = :email"), {"email": body.email.strip().lower()})
+        if result.fetchone():
+            raise HTTPException(409, "Este correo ya tiene una cuenta. Inicia sesión o recupera tu contraseña.")
 
         # Verificar en pre-registros pendientes
         result = await conn.execute(
@@ -8508,62 +9301,84 @@ async def create_pre_registration(body: PreRegistrationIn):
                 "business_slug": business_slug,
                 "whatsapp_number": body.whatsapp_number,
                 "website": website,
-                "plan": body.plan
+                "plan": canonical_plan or body.plan
             }
         )
 
-    # Usar la cuenta de la plataforma directamente (sin Stripe Connect)
-    t = await fetch_tenant("acidia")
-    if not t:
-        raise HTTPException(500, "Tenant de procesamiento de pagos no configurado")
+    # Usar la cuenta de la plataforma directamente (sin Stripe Connect).
+    # Si Stripe falla, liberar el slug reservado para que el cliente pueda reintentar.
+    try:
+        t = await fetch_tenant("acidia")
+        if not t:
+            raise HTTPException(503, "Tenant de procesamiento de pagos no configurado")
 
-    line_items = []
-    if body.plan == "cart":
-        for item in cart_line_items:
-            price_id = (item.price or "").strip()
-            if price_id:
-                line_items.append({"price": price_id, "quantity": max(1, int(item.quantity or 1))})
-    elif direct_price_id:
-        line_items.append({"price": direct_price_id, "quantity": 1})
-    else:
-        # Asegurar que existan los precios en la cuenta de la plataforma
+        line_items = []
         prices = _tenant_stripe_prices(t)
-        if body.plan not in prices:
+        if canonical_plan not in prices:
             prices = await ensure_platform_prices(t)
-        line_items.append({"price": prices[body.plan], "quantity": 1})
+        line_items.append({"price": prices[canonical_plan], "quantity": 1})
 
-    if not line_items:
-        raise HTTPException(400, "No hay productos válidos para pagar")
+        setup_amounts = {"starter_web": 200_000, "ecommerce": 300_000}
+        settings = (t.get("settings") or {}).copy()
+        setup_prices = settings.get("platform_setup_prices", {})
+        setup_price_id = setup_prices.get(canonical_plan)
+        try:
+            setup_price = stripe.Price.retrieve(setup_price_id) if setup_price_id else None
+            if (
+                not setup_price
+                or setup_price.unit_amount != setup_amounts[canonical_plan]
+                or getattr(setup_price, "recurring", None)
+            ):
+                raise ValueError("setup price missing or stale")
+        except Exception:
+            setup_product = stripe.Product.create(name=f"AcidIA – Setup {canonical_plan}")
+            setup_price = stripe.Price.create(
+                product=setup_product.id,
+                currency="mxn",
+                unit_amount=setup_amounts[canonical_plan],
+            )
+            setup_price_id = setup_price.id
+            setup_prices[canonical_plan] = setup_price_id
+            await merge_tenant_settings("acidia", {"platform_setup_prices": setup_prices})
+        line_items.append({"price": setup_price_id, "quantity": 1})
 
-    line_items_summary = json.dumps(line_items)[:450]
-
-    # Crear sesión de Stripe directamente en la cuenta de la plataforma
-    session = stripe.checkout.Session.create(
-        mode="subscription",
-        line_items=line_items,
-        success_url=f"{SITE_URL}/bienvenida?session_id={{CHECKOUT_SESSION_ID}}",
-        cancel_url=f"{SITE_URL}/pago-cancelado?registration_id={registration_id}",
-        customer_email=body.email,
-        metadata={
-            "registration_id": registration_id,
-            "business_slug": business_slug,
-            "plan": body.plan,
-            "price_id": direct_price_id,
-            "line_items": line_items_summary,
-            "is_new_tenant": "true"
-        },
-    )
-
-    # Actualizar el pre-registro con el session_id de Stripe
-    async with db_engine.begin() as conn:
-        await conn.execute(
-            text("""
-                UPDATE pre_registrations
-                SET stripe_session_id = :session_id, updated_at = NOW()
-                WHERE id = :id
-            """),
-            {"session_id": session.id, "id": registration_id}
+        line_items_summary = json.dumps(line_items)[:450]
+        session = stripe.checkout.Session.create(
+            mode="subscription",
+            line_items=line_items,
+            success_url=f"{SITE_URL}/bienvenida?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{SITE_URL}/pago-cancelado?registration_id={registration_id}",
+            customer_email=body.email,
+            metadata={
+                "registration_id": registration_id,
+                "business_slug": business_slug,
+                "plan": canonical_plan,
+                "price_id": "",
+                "line_items": line_items_summary,
+                "plan_key": canonical_plan,
+                "is_new_tenant": "true",
+            },
         )
+
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text("""
+                    UPDATE pre_registrations
+                    SET stripe_session_id = :session_id, updated_at = NOW()
+                    WHERE id = :id
+                """),
+                {"session_id": session.id, "id": registration_id},
+            )
+    except Exception as exc:
+        await mark_pre_registration_payment_issue(
+            registration_id=registration_id,
+            status="checkout_failed",
+            reason=f"{type(exc).__name__}: {str(exc)[:250]}",
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        log.exception("No se pudo crear la sesión de pago para el pre-registro %s", registration_id)
+        raise HTTPException(502, "No se pudo iniciar el pago. Intenta nuevamente.") from exc
 
     log.info(f"Pre-registro creado: {registration_id} para {business_slug}")
 
@@ -8612,7 +9427,10 @@ async def create_user_manual(body: UserCreateIn, request: Request):
 
     tenant_slug = body.tenant.strip().lower()
     email = body.email.strip().lower()
-    password = body.password
+    canonical_plan = normalize_plan_key(body.plan_key)
+    if not canonical_plan:
+        raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
+    temp_password = secrets.token_urlsafe(16)
 
     if not valid_slug(tenant_slug):
         raise HTTPException(400, "Tenant inválido. Usa solo letras minúsculas, números y guiones.")
@@ -8641,16 +9459,16 @@ async def create_user_manual(body: UserCreateIn, request: Request):
             {
                 "slug": tenant_slug,
                 "name": tenant_slug.title(),
-                "settings": json.dumps({"manual_creation": True})
+                "settings": json.dumps({"manual_creation": True, "plan_key": canonical_plan, "signup_source": "invitation", "onboarding_complete": False, "onboarding_step": 0})
             }
         )
 
         # Crear el usuario
-        password_hash = hash_password(password)
+        password_hash = hash_password(temp_password)
         result = await conn.execute(
             text("""
-                INSERT INTO users (tenant_slug, email, password_hash, role)
-                VALUES (:tenant_slug, :email, :password_hash, :role)
+                INSERT INTO users (tenant_slug, email, password_hash, role, must_change_password)
+                VALUES (:tenant_slug, :email, :password_hash, :role, TRUE)
                 RETURNING id
             """),
             {
@@ -8671,10 +9489,10 @@ async def create_user_manual(body: UserCreateIn, request: Request):
     _backend_url = os.getenv("BACKEND_URL", "https://widget-backend-1-pip5.onrender.com").rstrip("/")
     widget_snippet = f'&lt;script src="{_backend_url}/widget/loader.js" data-tenant="{tenant_slug}"&gt;&lt;/script&gt;'
     user_email_body = f"""
-    <h2>Bienvenido a Acid IA</h2>
+    <h2>Bienvenido a AcidIA</h2>
     <p>Tu cuenta ha sido creada exitosamente. Aquí están tus credenciales de acceso:</p>
     <p><strong>Email:</strong> {email}</p>
-    <p><strong>Contraseña:</strong> {password}</p>
+    <p><strong>Contraseña temporal:</strong> {temp_password}</p>
     <p><strong>Tenant:</strong> {tenant_slug}</p>
     <br>
     <p>Puedes iniciar sesión en: <a href="{login_url}">{login_url}</a></p>
@@ -8685,7 +9503,8 @@ async def create_user_manual(body: UserCreateIn, request: Request):
       {widget_snippet}
     </div>
     <br>
-    <p>Te recomendamos cambiar tu contraseña después de iniciar sesión por primera vez.</p>
+    <p><strong>Por seguridad, deberás cambiar esta contraseña antes de acceder a Acid Dash.</strong></p>
+    <p>Paquete asignado: {get_plan_definition(canonical_plan)['name']}</p>
     <p>Saludos,<br>El equipo de Acid IA</p>
     """
     
@@ -8876,19 +9695,33 @@ async def stripe_webhook(request: Request):
             log.info(f"Procesando nuevo tenant desde checkout: {business_slug} (reg: {registration_id})")
 
             # Procesar el nuevo tenant de forma asíncrona
-            asyncio.create_task(process_new_tenant_from_payment(
-                registration_id=registration_id,
-                business_slug=business_slug,
-                plan=plan,
-                stripe_session_id=sid,
-                stripe_customer_id=cust_id,
-                stripe_subscription_id=sub_id
-            ))
+            if data.get("payment_status") in {"paid", "no_payment_required"}:
+                await process_new_tenant_from_payment(
+                    registration_id=registration_id,
+                    business_slug=business_slug,
+                    plan=plan,
+                    stripe_session_id=sid,
+                    stripe_customer_id=cust_id,
+                    stripe_subscription_id=sub_id
+                )
+            else:
+                log.info(f"Checkout aún no pagado; esperando confirmación asíncrona: {sid}")
         else:
             # Checkout normal (no es un nuevo tenant)
             asyncio.create_task(store_event(tenant_slug, sid or "stripe", "stripe_checkout_completed",
                                             {"subscription": sub_id, "customer": cust_id}))
 
+    elif etype == "checkout.session.async_payment_succeeded":
+        metadata = data.get("metadata", {}) or {}
+        if metadata.get("is_new_tenant") == "true":
+            await process_new_tenant_from_payment(
+                registration_id=metadata.get("registration_id"),
+                business_slug=metadata.get("business_slug"),
+                plan=metadata.get("plan_key") or metadata.get("plan"),
+                stripe_session_id=data.get("id"),
+                stripe_customer_id=data.get("customer"),
+                stripe_subscription_id=data.get("subscription"),
+            )
     elif etype == "invoice.paid":
         asyncio.create_task(store_event(tenant_slug, "stripe", "stripe_invoice_paid",
                                         {"invoice": data.get("id")}))
@@ -9041,7 +9874,7 @@ async def stripe_checkout_send_whatsapp(body: SendWaCheckoutIn, tenant: str = Qu
     to_e164 = norm_phone(to)
     txt = f"Hola 👋 Aquí tienes tu enlace de pago seguro: {url}\n\nSi necesitas ayuda, responde este WhatsApp."
     try:
-        await twilio_send_whatsapp(tenant, to_e164, txt)
+        await twilio_send_whatsapp(tenant, to_e164, txt, category="utility")
     except Exception as e:
         log.error(f"WA send error: {e}")
         raise HTTPException(502, "No se pudo enviar el WhatsApp")

@@ -10,12 +10,7 @@ interface RegisterForm {
   businessName: string
   whatsappNumber: string
   website: string
-  plan: 'starter' | 'addon-whatsapp' | 'addon-ecommerce' | 'modulo-meta' | 'paquete-web' | 'paquete-ecommerce' | 'web-basic' | 'web-premium' | 'web-ecommerce'
-}
-
-interface CartLineItem {
-  price: string
-  quantity: number
+  plan: 'starter_web' | 'ecommerce'
 }
 
 function normalizeWebsite(value: string) {
@@ -31,8 +26,6 @@ export default function Register() {
   const [searchParams] = useSearchParams()
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [cartItems, setCartItems] = useState<CartLineItem[]>([])
-  const [selectedPriceId, setSelectedPriceId] = useState('')
   const [form, setForm] = useState<RegisterForm>({
     fullName: '',
     phone: '',
@@ -40,35 +33,16 @@ export default function Register() {
     businessName: '',
     whatsappNumber: '',
     website: '',
-    plan: 'starter'
+    plan: 'starter_web'
   })
 
   useEffect(() => {
     const planFromUrl = searchParams.get('plan')
-    const validPlans = ['starter', 'addon-whatsapp', 'addon-ecommerce', 'modulo-meta', 'paquete-web', 'paquete-ecommerce', 'web-basic', 'web-premium', 'web-ecommerce']
+    const validPlans = ['starter_web', 'ecommerce']
     if (planFromUrl && validPlans.includes(planFromUrl)) {
       setForm(prev => ({ ...prev, plan: planFromUrl as any }))
     }
 
-    setSelectedPriceId(searchParams.get('price') || '')
-
-    const cartFromUrl = searchParams.get('cart')
-    if (cartFromUrl) {
-      try {
-        const parsed = JSON.parse(cartFromUrl)
-        if (Array.isArray(parsed)) {
-          const safeItems = parsed
-            .map((item: any) => ({
-              price: String(item?.price || '').trim(),
-              quantity: Math.max(1, Number.parseInt(String(item?.quantity || 1), 10) || 1),
-            }))
-            .filter((item: CartLineItem) => item.price)
-          setCartItems(safeItems)
-        }
-      } catch {
-        setCartItems([])
-      }
-    }
   }, [searchParams])
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -87,9 +61,7 @@ export default function Register() {
           business_name: form.businessName,
           whatsapp_number: form.whatsappNumber,
           website: normalizeWebsite(form.website),
-          plan: cartItems.length > 0 ? 'cart' : form.plan,
-          price_id: cartItems.length > 0 ? undefined : selectedPriceId || undefined,
-          line_items: cartItems.length > 0 ? cartItems : undefined
+          plan: form.plan
         })
       })
 
@@ -110,13 +82,31 @@ export default function Register() {
     setForm(prev => ({ ...prev, [e.target.name]: e.target.value }))
   }
 
-  const plans = t('register.plans', { returnObjects: true }) as unknown as Array<{
+  const plans: Array<{
     id: RegisterForm['plan']
     name: string
     subtitle: string
     price: string
+    firstPayment: string
     features: string[]
-  }>
+  }> = [
+    {
+      id: 'starter_web',
+      name: 'Starter Web',
+      subtitle: 'Tu presencia digital con automatización.',
+      price: '$2,500 MXN / mes',
+      firstPayment: '$4,500 MXN',
+      features: ['Setup único: $2,000 MXN', 'Sitio web de hasta 5 secciones', 'Catálogo interno de hasta 20 productos', 'Facebook e Instagram', '200 mensajes Utility de WhatsApp al mes', 'Google Calendar y pagos', '1 millón de tokens al mes']
+    },
+    {
+      id: 'ecommerce',
+      name: 'E-commerce',
+      subtitle: 'Operación comercial conectada.',
+      price: '$4,000 MXN / mes',
+      firstPayment: '$7,000 MXN',
+      features: ['Setup único: $3,000 MXN', 'Todo lo incluido en Starter Web', 'Shopify y Mercado Libre', 'Carga de hasta 100 productos', 'Sincronización de inventario con Sheets', '300 mensajes Utility de WhatsApp al mes', '1 millón de tokens al mes']
+    }
+  ]
 
   return (
     <div
@@ -266,23 +256,7 @@ export default function Register() {
                 <hr style={{ borderColor: 'var(--md-outline-variant)', marginTop: '12px' }} />
               </div>
 
-              {cartItems.length > 0 && (
-                <div
-                  className="rounded-[16px] border p-4 text-sm"
-                  style={{
-                    background: 'var(--md-surface-container-high)',
-                    borderColor: 'var(--md-outline-variant)',
-                    color: 'var(--md-on-surface)'
-                  }}
-                >
-                  <p className="font-semibold">{t('register.cart_checkout')}</p>
-                  <p className="mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>
-                    {t('register.cart_checkout_hint', { count: cartItems.reduce((sum, item) => sum + item.quantity, 0) })}
-                  </p>
-                </div>
-              )}
-
-              <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${cartItems.length > 0 ? 'opacity-60 pointer-events-none' : ''}`}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {plans.map((plan) => {
                   const selected = form.plan === plan.id
                   return (
@@ -341,6 +315,9 @@ export default function Register() {
                         style={{ color: selected ? 'var(--md-on-primary-container)' : 'var(--md-on-surface-variant)' }}
                       >
                         {t('register.tax')}
+                      </p>
+                      <p className="text-[12px] font-semibold mb-3" style={{ color: selected ? 'var(--md-on-primary-container)' : 'var(--md-on-surface)' }}>
+                        Primer pago: {plan.firstPayment}
                       </p>
                       <ul className="space-y-1.5">
                         {plan.features.map((f) => (

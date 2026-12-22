@@ -33,6 +33,8 @@ interface Tenant {
 interface Profile {
   user: User;
   tenant: Tenant;
+  plan?: string;
+  plan_origin?: string;
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -223,6 +225,7 @@ function Dashboard() {
   const navigate = useNavigate();
   const [token, setToken] = useState(() => localStorage.getItem('zia_token') || '');
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [usage, setUsage] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState('integrations');
@@ -254,6 +257,9 @@ function Dashboard() {
       if (!res.ok) throw new Error('Sesión inválida');
       const data = await res.json();
       setProfile(data);
+      if (!data.onboarding_complete) { navigate('/onboarding', { replace: true }); return }
+      const usageResponse = await fetch(`${API_BASE}/auth/usage`, { headers: { Authorization: `Bearer ${token}` } });
+      if (usageResponse.ok) setUsage(await usageResponse.json());
     } catch (err) {
       console.error(err);
       localStorage.removeItem('zia_token');
@@ -643,6 +649,15 @@ function Dashboard() {
         ? 'Messenger'
         : t('dashboard.session');
   const selectedContentUrl = selectedConversation ? conversationUrl(selectedConversation) : '';
+  const tokenUsed = Number(usage?.usage?.input_tokens || 0) + Number(usage?.usage?.output_tokens || 0);
+  const tokenLimit = Number(usage?.limits?.tokens_total_monthly || 1000000);
+  const inputTokenUsed = Number(usage?.usage?.input_tokens || 0);
+  const inputTokenLimit = Number(usage?.limits?.tokens_input_monthly || 900000);
+  const outputTokenUsed = Number(usage?.usage?.output_tokens || 0);
+  const outputTokenLimit = Number(usage?.limits?.tokens_output_monthly || 100000);
+  const utilityUsed = Number(usage?.usage?.whatsapp_utility_messages || 0);
+  const utilityLimit = Number(usage?.limits?.whatsapp_utility_monthly || (profile?.plan === 'ecommerce' ? 300 : 200));
+  const periodEnd = usage?.period_end ? new Date(usage.period_end).toLocaleDateString('es-MX') : null;
 
   // ─── Render ──────────────────────────────────────────────────────────────────
   return (
@@ -754,6 +769,23 @@ function Dashboard() {
       {/* ── Main Content ── */}
       <main className={`max-w-7xl mx-auto ${selectedSession && activeTab === 'messages' ? 'px-0 sm:px-6 lg:px-8 py-3 sm:py-6' : 'px-3 sm:px-6 lg:px-8 py-4 sm:py-6'}`}>
 
+        <section className="rounded-[16px] p-4 sm:p-5 mb-5 flex flex-wrap items-center justify-between gap-3" style={{ background: 'var(--md-surface-container)', border: '1px solid var(--md-outline-variant)' }}>
+          <div>
+            <p className="text-[11px] uppercase tracking-[.08em] font-semibold" style={{ color: 'var(--md-on-surface-variant)' }}>Paquete activo</p>
+            <p className="text-lg font-semibold mt-1" style={{ color: 'var(--md-on-surface)' }}>{profile.plan === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</p>
+            <p className="text-xs mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>{profile.plan === 'ecommerce' ? 'Shopify y Mercado Libre incluidos' : 'Catálogo interno incluido · Shopify y Mercado Libre no incluidos'}</p>
+            <div className="text-xs mt-2 space-y-1" style={{ color: 'var(--md-on-surface-variant)' }}>
+              <p>Tokens de entrada: {inputTokenUsed.toLocaleString('es-MX')} / {inputTokenLimit.toLocaleString('es-MX')}</p>
+              <p>Tokens de salida: {outputTokenUsed.toLocaleString('es-MX')} / {outputTokenLimit.toLocaleString('es-MX')}</p>
+              <p>WhatsApp Utility: {utilityUsed} / {utilityLimit}{periodEnd ? ` · Reinicio: ${periodEnd}` : ''}</p>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden mt-2 max-w-[420px]" style={{ background: 'var(--md-outline-variant)' }}>
+              <div className="h-full rounded-full" style={{ width: `${Math.min(100, tokenLimit ? tokenUsed / tokenLimit * 100 : 0)}%`, background: 'var(--md-primary)' }} />
+            </div>
+          </div>
+          <span className="text-xs px-3 py-1.5 rounded-full" style={{ background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }}>Integraciones opcionales · puedes conectarlas después</span>
+        </section>
+
         {/* Global error banner */}
         {error && (
           <div
@@ -783,6 +815,7 @@ function Dashboard() {
         {activeTab === 'integrations' && (
           <Integrations
             token={token}
+            planKey={profile.plan || 'starter_web'}
             onConnectionChange={() => {
               fetchProfile(false);
               fetchFacebookPages();

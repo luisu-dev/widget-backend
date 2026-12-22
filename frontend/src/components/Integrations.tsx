@@ -8,6 +8,7 @@ import { API_BASE } from '../config'
 interface IntegrationsProps {
   token: string;
   onConnectionChange: () => void;
+  planKey?: string;
 }
 
 type CalendarFieldKey =
@@ -41,7 +42,9 @@ interface GoogleCalendarItem {
   time_zone?: string;
 }
 
-export default function Integrations({ token, onConnectionChange }: IntegrationsProps) {
+export default function Integrations({ token, onConnectionChange, planKey = 'starter_web' }: IntegrationsProps) {
+  const canUseEcommerce = planKey === 'ecommerce';
+  const maxCatalogProducts = canUseEcommerce ? 100 : 20;
   const { t } = useTranslation();
   const [activeSection, setActiveSection] = useState<string | null>(null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
@@ -90,6 +93,12 @@ export default function Integrations({ token, onConnectionChange }: Integrations
   const [shopifyFeedback, setShopifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [shopifyProducts, setShopifyProducts] = useState<any[]>([]);
   const [shopifyProductsLoading, setShopifyProductsLoading] = useState(false);
+  const [shopifyExpanded, setShopifyExpanded] = useState(false);
+  const [mercadoLibreStatus, setMercadoLibreStatus] = useState<any>(null);
+  const [mercadoLibreQuestions, setMercadoLibreQuestions] = useState<any[]>([]);
+  const [mercadoLibreDrafts, setMercadoLibreDrafts] = useState<Record<string, string>>({});
+  const [mercadoLibreLoading, setMercadoLibreLoading] = useState(false);
+  const [mercadoLibreFeedback, setMercadoLibreFeedback] = useState<string | null>(null);
 
   // Tenants/brands for multi-brand integrations
   const [tenants, setTenants] = useState<any[]>([]);
@@ -111,9 +120,13 @@ export default function Integrations({ token, onConnectionChange }: Integrations
     fetchTenants();
     fetchConnectedPagesCount();
     fetchGoogleCalendarSettings();
-    fetchShopifyStatus();
+    if (canUseEcommerce) fetchShopifyStatus();
     fetchCatalogSource();
   }, []);
+
+  useEffect(() => {
+    if (canUseEcommerce) fetchMercadoLibreStatus();
+  }, [canUseEcommerce]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -137,6 +150,24 @@ export default function Integrations({ token, onConnectionChange }: Integrations
     const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`;
     window.history.replaceState({}, '', nextUrl);
   }, [onConnectionChange]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mlConnected = params.get('mercadolibre_connected') === 'true';
+    const mlError = params.get('mercadolibre_error');
+    if (mlConnected || mlError) {
+      if (mlConnected) {
+        setMercadoLibreFeedback('Mercado Libre quedó conectado.');
+        fetchMercadoLibreStatus();
+      } else {
+        setMercadoLibreFeedback('No se pudo completar la autorización de Mercado Libre.');
+      }
+      params.delete('mercadolibre_connected');
+      params.delete('mercadolibre_error');
+      const nextQuery = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`);
+    }
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -174,6 +205,85 @@ export default function Integrations({ token, onConnectionChange }: Integrations
     onConnectionChange();
   };
 
+  const fetchMercadoLibreStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/status`, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.ok) setMercadoLibreStatus(await response.json());
+    } catch (error) {
+      console.error('Error fetching Mercado Libre status:', error);
+    }
+  };
+
+  const connectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/connect`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo iniciar la conexión.');
+      window.location.href = result.auth_url;
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo conectar Mercado Libre.');
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const disconnectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/disconnect`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) throw new Error('No se pudo desconectar Mercado Libre.');
+      setMercadoLibreStatus({ connected: false });
+      setMercadoLibreQuestions([]);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo desconectar Mercado Libre.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const fetchMercadoLibreQuestions = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/questions`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudieron cargar las preguntas.');
+      setMercadoLibreQuestions(result.questions || []);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudieron cargar las preguntas.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const requestMercadoLibreApproval = async (question: any) => {
+    const draft = (mercadoLibreDrafts[String(question.id)] || '').trim();
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          question_id: Number(question.id),
+          question_text: question.text,
+          item_title: question.item_title || question.item?.title || '',
+          draft_text: draft || undefined
+        })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo enviar la propuesta a WhatsApp.');
+      setMercadoLibreFeedback(`Propuesta enviada a ${result.sent_to}. Responde APROBAR ${result.pending_answer_id} o RECHAZAR ${result.pending_answer_id} desde el número autorizado.`);
+      setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: result.draft_text || '' }));
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo solicitar la aprobación.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+
   const fetchTenants = async () => {
     try {
       const res = await fetch(`${API_BASE}/auth/tenants`, {
@@ -204,17 +314,16 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
   const fetchShopifyStatus = async () => {
     try {
-      const res = await fetch(`${API_BASE}/v1/admin/tenant/settings`, {
+      const res = await fetch(`${API_BASE}/v1/admin/shopify/status`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await res.json();
-        const settings = data.settings || {};
-        if (settings.shopify_domain && (settings.shopify_storefront_token || settings.shopify_admin_token)) {
-          setShopifyStatus({ connected: true, domain: settings.shopify_domain, shopName: settings.shopify_shop_name });
-        } else {
-          setShopifyStatus({ connected: false });
-        }
+        setShopifyStatus({
+          connected: Boolean(data.connected),
+          domain: data.domain || undefined,
+          shopName: data.shop_name || undefined,
+        });
       }
     } catch (error) {
       console.error('Error fetching Shopify status:', error);
@@ -1292,17 +1401,36 @@ export default function Integrations({ token, onConnectionChange }: Integrations
             <div className="border-t border-white/10"></div>
 
             {/* Mercado Libre */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="text-sm font-medium text-white">Mercado Libre</h4>
-                <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
+            {canUseEcommerce && <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
+                  <p className="text-xs text-gray-400 mt-1">Conecta tu cuenta, prepara respuestas y apruébalas desde el WhatsApp de notificaciones antes de publicarlas.</p>
+                </div>
+                <span className={`text-xs ${mercadoLibreStatus?.connected ? 'text-green-400' : 'text-gray-500'}`}>{mercadoLibreStatus?.connected ? `Conectado · ${mercadoLibreStatus.nickname || 'Cuenta vinculada'}` : 'Sin conectar'}</span>
               </div>
-              <p className="text-xs text-gray-400">
-                {t('integrations.mercado_desc')}
-              </p>
-            </div>
+              {mercadoLibreFeedback && <p className="text-xs text-[#04d9b5]">{mercadoLibreFeedback}</p>}
+              {!mercadoLibreStatus?.connected ? (
+                <button onClick={connectMercadoLibre} disabled={mercadoLibreLoading} className="px-4 py-2 rounded-lg bg-[#04d9b5] text-black text-xs font-semibold disabled:opacity-50">{mercadoLibreLoading ? 'Conectando...' : 'Conectar Mercado Libre'}</button>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <button onClick={fetchMercadoLibreQuestions} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg bg-white/10 border border-white/15 text-white text-xs disabled:opacity-50">{mercadoLibreLoading ? 'Cargando...' : 'Consultar preguntas pendientes'}</button>
+                    <button onClick={disconnectMercadoLibre} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg border border-red-400/30 text-red-300 text-xs disabled:opacity-50">Desconectar</button>
+                  </div>
+                  {mercadoLibreQuestions.map((question: any) => (
+                    <div key={question.id} className="rounded-lg border border-white/10 p-3 space-y-2">
+                      <p className="text-xs text-gray-300">{question.text}</p>
+                      <textarea rows={2} value={mercadoLibreDrafts[String(question.id)] || ''} onChange={e => setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: e.target.value }))} placeholder="Escribe una respuesta..." className="w-full px-3 py-2 rounded-lg bg-black/20 border border-white/10 text-white text-xs" />
+                      <button onClick={() => requestMercadoLibreApproval(question)} disabled={mercadoLibreLoading || !(mercadoLibreDrafts[String(question.id)] || '').trim()} className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40">Enviar a WhatsApp para aprobar</button>
+                    </div>
+                  ))}
+                  {mercadoLibreQuestions.length === 0 && <p className="text-xs text-gray-500">No hay preguntas cargadas. Consulta para revisar las pendientes.</p>}
+                </div>
+              )}
+            </div>}
 
-            <div className="border-t border-white/10"></div>
+            {canUseEcommerce && <div className="border-t border-white/10"></div>}
 
 
             {/* Catálogo de productos: Stripe o Shopify */}
@@ -1318,7 +1446,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                 </div>
               )}
 
-              {catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
+              {canUseEcommerce && catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
                 <label className="block space-y-2">
                   <span className="text-xs text-gray-300">{t('integrations.catalog_source')}</span>
                   <select
@@ -1347,11 +1475,11 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                   <div className="flex items-center justify-between gap-3">
                     <div>
                       <h5 className="text-sm font-medium text-white">{t('integrations.internal_catalog')}</h5>
-                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: 20 })}</p>
+                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: maxCatalogProducts })}</p>
                     </div>
                     <button
                       onClick={() => { setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' }); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
-                      disabled={stripeProducts.length >= 20 || catalogSaving}
+                      disabled={stripeProducts.length >= maxCatalogProducts || catalogSaving}
                       className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40"
                     >
                       + {t('integrations.add_product')}
@@ -1402,10 +1530,10 @@ export default function Integrations({ token, onConnectionChange }: Integrations
               )}
             </div>
 
-      {/* ── Shopify ── */}
-      <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
+      {/* ── Shopify: solo E-commerce ── */}
+      {canUseEcommerce && <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
         <button
-          onClick={() => toggleSection('shopify')}
+          onClick={() => setShopifyExpanded(prev => !prev)}
           className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
         >
           <div className="flex items-center space-x-4">
@@ -1419,7 +1547,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
               ? <span className="text-xs text-green-400">● {t('integrations.connected')}</span>
               : <span className="text-xs text-gray-500">{t('integrations.not_connected')}</span>}
             <svg
-              className={`w-4 h-4 text-[#04d9b5] transition-transform ${activeSection === 'shopify' ? 'rotate-180' : ''}`}
+              className={`w-4 h-4 text-[#04d9b5] transition-transform ${shopifyExpanded ? 'rotate-180' : ''}`}
               fill="none" viewBox="0 0 24 24" stroke="currentColor"
             >
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
@@ -1427,7 +1555,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
           </div>
         </button>
 
-        {activeSection === 'shopify' && (
+        {shopifyExpanded && (
           <div className="px-6 py-5 border-t border-white/10 bg-black/20 space-y-5">
 
             {shopifyFeedback && (
@@ -1539,7 +1667,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
             )}
           </div>
         )}
-      </div>
+      </div>}
           </div>
         )}
       </div>
