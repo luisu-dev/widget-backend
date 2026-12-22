@@ -1684,6 +1684,18 @@ class ChangeTemporaryPasswordIn(BaseModel):
     current_password: str
     new_password: str = Field(min_length=10, max_length=128)
 
+class OnboardingUpdateIn(BaseModel):
+    step: Optional[int] = Field(default=None, ge=0, le=3)
+    business_name: Optional[str] = Field(default=None, max_length=160)
+    assistant_tone: Optional[str] = Field(default=None, max_length=80)
+    contact_email: Optional[EmailStr] = None
+    contact_phone: Optional[str] = Field(default=None, max_length=40)
+    notification_phone: Optional[str] = Field(default=None, max_length=40)
+    whatsapp_business_phone: Optional[str] = Field(default=None, max_length=40)
+    website_type: Optional[str] = None
+    website_url: Optional[str] = Field(default=None, max_length=500)
+    completed: bool = False
+
 
 class TenantSettingsUpdate(BaseModel):
     whatsapp: Optional[str] = None
@@ -4318,6 +4330,72 @@ async def auth_me(current = Depends(require_user)):
         "tenant": sanitize_public_data(tenant),
         "plan": (tenant or {}).get("settings", {}).get("plan_key", "starter_web"),
         "plan_origin": (tenant or {}).get("settings", {}).get("signup_source"),
+        "onboarding_complete": (tenant or {}).get("settings", {}).get("onboarding_complete", True),
+        "onboarding": (tenant or {}).get("settings", {}).get("onboarding", {}),
+    }
+
+
+@app.post("/auth/onboarding")
+async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user)):
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = (tenant.get("settings") or {}).copy()
+    onboarding = (settings.get("onboarding") or {}).copy()
+    updates = body.model_dump(exclude_unset=True)
+    completed = bool(updates.pop("completed", False))
+    step = updates.pop("step", None)
+    website_type = updates.get("website_type")
+    if website_type and website_type not in {"existing", "build_with_acidia", "later"}:
+        raise HTTPException(400, "Opción de sitio web inválida.")
+    if step is not None:
+        settings["onboarding_step"] = step
+    for key, value in updates.items():
+        if value is not None:
+            onboarding[key] = value.strip() if isinstance(value, str) else value
+    settings["onboarding"] = onboarding
+    if onboarding.get("business_name"):
+        settings["brand_name"] = onboarding["business_name"]
+    if completed:
+        settings["onboarding_complete"] = True
+        settings["onboarding_completed_at"] = datetime.now(timezone.utc).isoformat()
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenants
+            SET name = COALESCE(:name, name), settings = CAST(:settings AS JSONB), updated_at = NOW()
+            WHERE slug = :slug
+        """), {
+            "name": onboarding.get("business_name"),
+            "settings": json.dumps(settings),
+            "slug": current["tenant_slug"],
+        })
+        if website_type == "build_with_acidia":
+            await conn.execute(text("""
+                INSERT INTO events (tenant_slug, session_id, type, payload)
+                VALUES (:tenant, :sid, 'website_build_request', CAST(:payload AS JSONB))
+            """), {
+                "tenant": current["tenant_slug"],
+                "sid": f"onboarding:{current['tenant_slug']}",
+                "payload": json.dumps({
+                    "business_name": onboarding.get("business_name") or tenant.get("name"),
+                    "contact_email": onboarding.get("contact_email") or current.get("email"),
+                    "contact_phone": onboarding.get("contact_phone"),
+                    "website_url": onboarding.get("website_url"),
+                }),
+            })
+    if website_type == "build_with_acidia":
+        await send_email_notification(
+            to_email=ADMIN_EMAIL,
+            subject=f"Solicitud de sitio web AcidIA: {tenant.get('name')}",
+            body=f"El cliente {tenant.get('name')} ({current.get('email')}) solicitó que AcidIA desarrolle su sitio web.\nURL actual: {onboarding.get('website_url') or 'No proporcionada'}",
+        )
+    return {
+        "ok": True,
+        "onboarding_complete": bool(settings.get("onboarding_complete", False)),
+        "onboarding_step": settings.get("onboarding_step", 0),
+        "onboarding": onboarding,
     }
 
 
@@ -8448,6 +8526,8 @@ async def process_new_tenant_from_payment(
                         "plan": canonical_plan,
                         "plan_key": canonical_plan,
                         "signup_source": "purchase",
+                        "onboarding_complete": False,
+                        "onboarding_step": 0,
                         "stripe_customer_id": stripe_customer_id,
                         "stripe_subscription_id": stripe_subscription_id,
                         "contact_name": full_name,
@@ -8906,7 +8986,7 @@ async def create_user_manual(body: UserCreateIn, request: Request):
             {
                 "slug": tenant_slug,
                 "name": tenant_slug.title(),
-                "settings": json.dumps({"manual_creation": True, "plan_key": canonical_plan, "signup_source": "invitation"})
+                "settings": json.dumps({"manual_creation": True, "plan_key": canonical_plan, "signup_source": "invitation", "onboarding_complete": False, "onboarding_step": 0})
             }
         )
 
