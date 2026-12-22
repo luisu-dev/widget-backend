@@ -32,6 +32,10 @@ export default function Login() {
       localStorage.setItem('zia_token', data.access_token)
       localStorage.setItem('token', data.access_token)
 
+      if (data.must_change_password) {
+        navigate('/change-password', { replace: true })
+        return
+      }
       const from = (location.state as any)?.from?.pathname || '/dashboard'
       navigate(from, { replace: true })
     } catch (err: any) {
