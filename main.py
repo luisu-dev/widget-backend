@@ -8099,6 +8099,11 @@ async def mercadolibre_callback(code: str = Query(...), state: str = Query(...))
             raise ValueError("invalid state")
     except Exception:
         raise HTTPException(400, "Estado OAuth de Mercado Libre inválido o expirado.")
+    callback_tenant = await fetch_tenant(tenant_slug)
+    callback_settings = (callback_tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not callback_tenant or not has_feature(callback_settings.get("plan_key") or "starter_web", "mercadolibre"):
+        raise HTTPException(403, "Mercado Libre no está incluido en el paquete de este tenant.")
     if not MERCADOLIBRE_CLIENT_ID or not MERCADOLIBRE_CLIENT_SECRET:
         raise HTTPException(503, "Credenciales OAuth de Mercado Libre no configuradas.")
     redirect_uri = MERCADOLIBRE_REDIRECT_URI or (
@@ -8554,9 +8559,13 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
     if not secret:
         log.warning(f"[shopify-webhook] tenant={tenant} sin shopify_webhook_secret")
         raise HTTPException(500, "Webhook secret no configurado para este tenant")
-    if hmac_header and not _verify_shopify_hmac(raw, hmac_header, secret):
-        log.warning(f"[shopify-webhook] firma inválida para tenant={tenant}")
+    if not hmac_header or not _verify_shopify_hmac(raw, hmac_header, secret):
+        log.warning(f"[shopify-webhook] firma ausente o inválida para tenant={tenant}")
         raise HTTPException(403, "Invalid HMAC signature")
+
+    from plan_entitlements import has_feature
+    if not has_feature((t.get("settings") or {}).get("plan_key") or "starter_web", "shopify"):
+        return {"ok": True, "ignored": "shopify_not_included_in_plan"}
 
     try:
         order = json.loads(raw)
