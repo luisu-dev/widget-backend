@@ -26,6 +26,7 @@ import qrcode
 from fastapi.responses import StreamingResponse
 import mimetypes
 import resend
+from plan_entitlements import normalize_plan_key, get_plan_definition, get_limit
 
 
 
@@ -325,6 +326,8 @@ async def require_user(request: Request) -> dict:
     user = await fetch_user_by_id(int(payload.get("sub", 0)))
     if not user or user.get("tenant_slug") != payload.get("tenant"):
         raise HTTPException(status_code=401, detail="Invalid credentials")
+    if user.get("must_change_password") and request.url.path != "/auth/change-password":
+        raise HTTPException(status_code=403, detail={"code": "password_change_required", "message": "Debes cambiar tu contraseña antes de continuar."})
     tenant = await fetch_tenant(user["tenant_slug"])
     if tenant:
         tenant_fb_user_id = (tenant.get("settings") or {}).get("fb_user_id")
@@ -939,14 +942,18 @@ def _tenant_stripe_prices(t: Optional[dict]) -> dict:
 
 # Precios por plan en centavos MXN (para la cuenta de la plataforma)
 _PLATFORM_PLAN_CENTS: dict = {
-    "starter":           50_000,  # $500 MXN/mes
+    "starter":           50_000,  # Legacy plan
+    "starter_web":       250_000, # $2,500 MXN/mes
+    "ecommerce":         400_000, # $4,000 MXN/mes
     "addon-whatsapp":    50_000,  # $500 MXN/mes
     "addon-ecommerce":   50_000,  # $500 MXN/mes
     "meta":             100_000,  # $1,000 MXN/mes (alias legacy)
 }
 
 _PLATFORM_PLAN_NAMES: dict = {
-    "starter":         "Acid IA – Plan Starter",
+    "starter":         "Acid IA – Plan Starter (legacy)",
+    "starter_web":     "AcidIA – Starter Web",
+    "ecommerce":       "AcidIA – E-commerce",
     "addon-whatsapp":  "Acid IA – Add-on WhatsApp",
     "addon-ecommerce": "Acid IA – Add-on E-commerce",
     "meta":            "Acid IA – Plan Meta",
@@ -1178,9 +1185,21 @@ async def on_startup():
                         updated_at TIMESTAMPTZ DEFAULT NOW()
                     );
                 """))
+                await conn.execute(text("ALTER TABLE users ADD COLUMN IF NOT EXISTS must_change_password BOOLEAN NOT NULL DEFAULT FALSE"))
                 await conn.execute(text(
                     "CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_slug)"
                 ))
+                await conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS tenant_usage_monthly (
+                        tenant_slug TEXT NOT NULL,
+                        period_start TIMESTAMPTZ NOT NULL,
+                        input_tokens BIGINT NOT NULL DEFAULT 0,
+                        output_tokens BIGINT NOT NULL DEFAULT 0,
+                        whatsapp_utility_messages INTEGER NOT NULL DEFAULT 0,
+                        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        PRIMARY KEY (tenant_slug, period_start)
+                    )
+                """))
                 await conn.execute(text("""
                     CREATE TABLE IF NOT EXISTS password_reset_tokens (
                         id BIGSERIAL PRIMARY KEY,
@@ -1514,6 +1533,12 @@ class AdminResetUsersIn(BaseModel):
 class AuthTokenOut(BaseModel):
     access_token: str
     token_type: str = "bearer"
+    must_change_password: bool = False
+
+
+class ChangeTemporaryPasswordIn(BaseModel):
+    current_password: str
+    new_password: str = Field(min_length=10, max_length=128)
 
 
 class TenantSettingsUpdate(BaseModel):
@@ -1531,7 +1556,8 @@ class TenantSettingsOut(BaseModel):
 class UserCreateIn(BaseModel):
     tenant: str
     email: EmailStr
-    password: str
+    password: Optional[str] = None
+    plan_key: str = "starter_web"
 
 
 class PreRegistrationIn(BaseModel):
@@ -1767,7 +1793,7 @@ async def fetch_user_by_email(email: str) -> Optional[dict]:
         return None
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT id, tenant_slug, email, password_hash, role FROM users WHERE email = :email"),
+            text("SELECT id, tenant_slug, email, password_hash, role, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE email = :email"),
             {"email": email.strip().lower()}
         )).first()
     return dict(row._mapping) if row else None
@@ -1778,7 +1804,7 @@ async def fetch_user_by_id(user_id: int) -> Optional[dict]:
         return None
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT id, tenant_slug, email, password_hash, role FROM users WHERE id = :id"),
+            text("SELECT id, tenant_slug, email, password_hash, role, COALESCE(must_change_password, FALSE) AS must_change_password FROM users WHERE id = :id"),
             {"id": int(user_id)}
         )).first()
     return dict(row._mapping) if row else None
@@ -4031,7 +4057,24 @@ async def auth_login(body: LoginIn):
                 )
         except Exception as e:
             log.debug(f"auth login update failed: {e}")
-    return AuthTokenOut(access_token=token)
+    return AuthTokenOut(access_token=token, must_change_password=bool(user.get("must_change_password")))
+
+
+@app.post("/auth/change-password")
+async def auth_change_temporary_password(body: ChangeTemporaryPasswordIn, current = Depends(require_user)):
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+    if not verify_password(body.current_password, current.get("password_hash", "")):
+        raise HTTPException(400, "La contraseña temporal actual no es correcta.")
+    if body.current_password == body.new_password:
+        raise HTTPException(400, "La nueva contraseña debe ser diferente.")
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE users SET password_hash = :password_hash,
+                must_change_password = FALSE, updated_at = NOW()
+            WHERE id = :id
+        """), {"password_hash": hash_password(body.new_password), "id": current["id"]})
+    return {"ok": True, "message": "Contraseña actualizada. Ya puedes entrar a Acid Dash."}
 
 
 @app.post("/auth/forgot-password")
@@ -4098,6 +4141,7 @@ async def auth_reset_password(body: ResetPasswordIn):
             text("""
                 UPDATE users
                 SET password_hash = :password_hash,
+                    must_change_password = FALSE,
                     updated_at = NOW()
                 WHERE id = :id
             """),
@@ -8219,6 +8263,7 @@ async def process_new_tenant_from_payment(
                            whatsapp_number, website, plan
                     FROM pre_registrations
                     WHERE id = :id AND status != 'completed'
+                    FOR UPDATE
                 """),
                 {"id": registration_id}
             )
@@ -8229,6 +8274,9 @@ async def process_new_tenant_from_payment(
                 return
 
             full_name, phone, email, business_name, business_slug, whatsapp, website, plan = prereg
+            canonical_plan = normalize_plan_key(plan)
+            if not canonical_plan:
+                raise ValueError(f"Plan inválido en pre-registro: {plan}")
 
             # 2. Crear el tenant
             await conn.execute(
@@ -8243,7 +8291,9 @@ async def process_new_tenant_from_payment(
                     "whatsapp": whatsapp,
                     "settings": json.dumps({
                         "brand_name": business_name,
-                        "plan": plan,
+                        "plan": canonical_plan,
+                        "plan_key": canonical_plan,
+                        "signup_source": "purchase",
                         "stripe_customer_id": stripe_customer_id,
                         "stripe_subscription_id": stripe_subscription_id,
                         "contact_name": full_name,
@@ -8260,8 +8310,8 @@ async def process_new_tenant_from_payment(
 
             result = await conn.execute(
                 text("""
-                    INSERT INTO users (tenant_slug, email, password_hash, role)
-                    VALUES (:tenant_slug, :email, :password_hash, :role)
+                    INSERT INTO users (tenant_slug, email, password_hash, role, must_change_password)
+                    VALUES (:tenant_slug, :email, :password_hash, :role, TRUE)
                     ON CONFLICT (email) DO NOTHING
                     RETURNING id
                 """),
@@ -8302,7 +8352,7 @@ Hola {full_name},
 
 Tu cuenta ha sido creada exitosamente. Aquí están tus credenciales de acceso:
 
-URL: https://acidia.app/login
+URL: {SITE_URL}/login
 Email: {email}
 Password temporal: {temp_password}
 Tenant/Negocio: {business_slug}
@@ -8494,11 +8544,12 @@ async def create_pre_registration(body: PreRegistrationIn):
     direct_price_id = (body.price_id or "").strip()
 
     # Validar que el plan sea válido
+    canonical_plan = normalize_plan_key(body.plan)
     if body.plan == "cart":
         if not cart_line_items:
             raise HTTPException(400, "El carrito no tiene productos válidos")
-    elif not direct_price_id and body.plan not in _PLATFORM_PLAN_CENTS:
-        raise HTTPException(400, f"Plan inválido. Debe ser uno de: {', '.join(_PLATFORM_PLAN_CENTS)}")
+    elif canonical_plan is None:
+        raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
 
     # Verificar que el slug no esté ya en uso
     async with db_engine.begin() as conn:
@@ -8549,7 +8600,7 @@ async def create_pre_registration(body: PreRegistrationIn):
                 "business_slug": business_slug,
                 "whatsapp_number": body.whatsapp_number,
                 "website": website,
-                "plan": body.plan
+                "plan": canonical_plan or body.plan
             }
         )
 
@@ -8564,14 +8615,27 @@ async def create_pre_registration(body: PreRegistrationIn):
             price_id = (item.price or "").strip()
             if price_id:
                 line_items.append({"price": price_id, "quantity": max(1, int(item.quantity or 1))})
-    elif direct_price_id:
-        line_items.append({"price": direct_price_id, "quantity": 1})
     else:
-        # Asegurar que existan los precios en la cuenta de la plataforma
+        # Los precios se resuelven en servidor: mensualidad + setup único.
         prices = _tenant_stripe_prices(t)
-        if body.plan not in prices:
+        if canonical_plan not in prices:
             prices = await ensure_platform_prices(t)
-        line_items.append({"price": prices[body.plan], "quantity": 1})
+        line_items.append({"price": prices[canonical_plan], "quantity": 1})
+        setup_amounts = {"starter_web": 200_000, "ecommerce": 300_000}
+        settings = (t.get("settings") or {}).copy()
+        setup_prices = settings.get("platform_setup_prices", {})
+        setup_price_id = setup_prices.get(canonical_plan)
+        try:
+            setup_price = stripe.Price.retrieve(setup_price_id) if setup_price_id else None
+            if not setup_price or setup_price.unit_amount != setup_amounts[canonical_plan] or getattr(setup_price, "recurring", None):
+                raise ValueError("setup price missing or stale")
+        except Exception:
+            setup_product = stripe.Product.create(name=f"AcidIA – Setup {canonical_plan}")
+            setup_price = stripe.Price.create(product=setup_product.id, currency="mxn", unit_amount=setup_amounts[canonical_plan])
+            setup_price_id = setup_price.id
+            setup_prices[canonical_plan] = setup_price_id
+            await merge_tenant_settings("acidia", {"platform_setup_prices": setup_prices})
+        line_items.append({"price": setup_price_id, "quantity": 1})
 
     if not line_items:
         raise HTTPException(400, "No hay productos válidos para pagar")
@@ -8588,9 +8652,10 @@ async def create_pre_registration(body: PreRegistrationIn):
         metadata={
             "registration_id": registration_id,
             "business_slug": business_slug,
-            "plan": body.plan,
-            "price_id": direct_price_id,
+            "plan": canonical_plan or body.plan,
+            "price_id": "",
             "line_items": line_items_summary,
+            "plan_key": canonical_plan or "",
             "is_new_tenant": "true"
         },
     )
@@ -8653,7 +8718,10 @@ async def create_user_manual(body: UserCreateIn, request: Request):
 
     tenant_slug = body.tenant.strip().lower()
     email = body.email.strip().lower()
-    password = body.password
+    canonical_plan = normalize_plan_key(body.plan_key)
+    if not canonical_plan:
+        raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
+    temp_password = secrets.token_urlsafe(16)
 
     if not valid_slug(tenant_slug):
         raise HTTPException(400, "Tenant inválido. Usa solo letras minúsculas, números y guiones.")
@@ -8682,16 +8750,16 @@ async def create_user_manual(body: UserCreateIn, request: Request):
             {
                 "slug": tenant_slug,
                 "name": tenant_slug.title(),
-                "settings": json.dumps({"manual_creation": True})
+                "settings": json.dumps({"manual_creation": True, "plan_key": canonical_plan, "signup_source": "invitation"})
             }
         )
 
         # Crear el usuario
-        password_hash = hash_password(password)
+        password_hash = hash_password(temp_password)
         result = await conn.execute(
             text("""
-                INSERT INTO users (tenant_slug, email, password_hash, role)
-                VALUES (:tenant_slug, :email, :password_hash, :role)
+                INSERT INTO users (tenant_slug, email, password_hash, role, must_change_password)
+                VALUES (:tenant_slug, :email, :password_hash, :role, TRUE)
                 RETURNING id
             """),
             {
