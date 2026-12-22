@@ -32,7 +32,7 @@ export default function AdminPanel() {
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null)
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
 
-  const [form, setForm] = useState({ tenantSlug: '', email: '', password: '' })
+  const [form, setForm] = useState({ tenantSlug: '', email: '', planKey: 'starter_web' })
   const [formLoading, setFormLoading] = useState(false)
   const [formError, setFormError] = useState('')
   const [formSuccess, setFormSuccess] = useState('')
@@ -78,13 +78,6 @@ export default function AdminPanel() {
     }
   }
 
-  const generatePassword = () => {
-    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789'
-    let p = ''
-    for (let i = 0; i < 12; i++) p += chars.charAt(Math.floor(Math.random() * chars.length))
-    setForm(prev => ({ ...prev, password: p }))
-  }
-
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault()
     setFormError('')
@@ -100,12 +93,12 @@ export default function AdminPanel() {
       const res = await fetch(`${API_BASE}/v1/admin/create-user-manual`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ tenant: tenantSlug, email: form.email.trim(), password: form.password })
+        body: JSON.stringify({ tenant: tenantSlug, email: form.email.trim(), plan_key: form.planKey })
       })
       const data = await res.json()
       if (!res.ok) throw new Error(data.detail || 'Error al crear el usuario')
-      setFormSuccess(`Tenant "${tenantSlug}" creado para ${form.email}`)
-      setForm({ tenantSlug: '', email: '', password: '' })
+      setFormSuccess(`Invitación enviada a ${form.email}. Deberá cambiar su contraseña al ingresar.`)
+      setForm({ tenantSlug: '', email: '', planKey: 'starter_web' })
       fetchTenants()
     } catch (err: any) {
       setFormError(err.message)
@@ -319,20 +312,16 @@ export default function AdminPanel() {
                 />
               </div>
               <div>
-                <label className="block text-sm font-medium text-gray-300 mb-1">Contraseña *</label>
-                <div className="flex gap-2">
-                  <input
-                    type="text" required
-                    value={form.password}
-                    onChange={e => setForm(prev => ({ ...prev, password: e.target.value }))}
-                    className="flex-1 px-4 py-2.5 bg-gray-900/50 border border-gray-600 rounded-lg text-white placeholder-gray-500 focus:outline-none focus:ring-2 focus:ring-cyan-400 focus:border-transparent"
-                    placeholder="Contraseña temporal"
-                  />
-                  <button type="button" onClick={generatePassword}
-                    className="px-3 py-2.5 bg-gray-600 hover:bg-gray-500 text-white rounded-lg transition text-sm whitespace-nowrap">
-                    Generar
-                  </button>
-                </div>
+                <label className="block text-sm font-medium text-gray-300 mb-1">Paquete *</label>
+                <select
+                  value={form.planKey}
+                  onChange={e => setForm(prev => ({ ...prev, planKey: e.target.value }))}
+                  className="w-full px-4 py-2.5 bg-gray-900/50 border border-gray-600 rounded-lg text-white focus:outline-none focus:ring-2 focus:ring-cyan-400"
+                >
+                  <option value="starter_web">Starter Web — $2,500 MXN/mes + $2,000 setup</option>
+                  <option value="ecommerce">E-commerce — $4,000 MXN/mes + $3,000 setup</option>
+                </select>
+                <p className="mt-1 text-xs text-gray-500">AcidIA genera una contraseña temporal segura y la envía por correo.</p>
               </div>
 
               {formSuccess && (
