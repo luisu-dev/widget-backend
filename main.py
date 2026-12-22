@@ -457,6 +457,42 @@ async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens:
             "output_tokens": max(0, int(output_tokens or 0)),
         })
 
+async def reserve_utility_message(tenant_slug: str) -> None:
+    if not db_engine or not tenant_slug:
+        return
+    tenant = await fetch_tenant(tenant_slug)
+    plan_key = ((tenant or {}).get("settings") or {}).get("plan_key") or "starter_web"
+    limit = get_limit(plan_key, "whatsapp_utility_monthly")
+    period_start = _usage_period_start()
+    async with db_engine.begin() as conn:
+        result = await conn.execute(text("""
+            INSERT INTO tenant_usage_monthly
+                (tenant_slug, period_start, whatsapp_utility_messages, updated_at)
+            VALUES (:tenant, :period_start, 1, NOW())
+            ON CONFLICT (tenant_slug, period_start) DO UPDATE SET
+                whatsapp_utility_messages = tenant_usage_monthly.whatsapp_utility_messages + 1,
+                updated_at = NOW()
+            WHERE tenant_usage_monthly.whatsapp_utility_messages < :limit
+            RETURNING whatsapp_utility_messages
+        """), {"tenant": tenant_slug, "period_start": period_start, "limit": limit})
+        if not result.fetchone():
+            raise HTTPException(status_code=429, detail={
+                "code": "monthly_whatsapp_utility_quota_exceeded",
+                "message": "Tu paquete alcanzó su límite mensual de mensajes Utility de WhatsApp."
+            })
+
+
+async def release_utility_message(tenant_slug: str) -> None:
+    if not db_engine or not tenant_slug:
+        return
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenant_usage_monthly
+            SET whatsapp_utility_messages = GREATEST(0, whatsapp_utility_messages - 1),
+                updated_at = NOW()
+            WHERE tenant_slug = :tenant AND period_start = :period_start
+        """), {"tenant": tenant_slug, "period_start": _usage_period_start()})
+
 
 async def tracked_chat_completion(tenant_slug: str, messages: list[dict], timeout: Optional[float] = None):
     output_limit = await ensure_token_budget(tenant_slug, messages)
@@ -1481,22 +1517,30 @@ def _twilio_req_is_valid(request: Request, auth_token: str) -> bool:
         log.error(f"Error validando firma Twilio: {e}")
         return False
 
-async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str) -> dict:
-    t = await fetch_tenant(tenant_slug)
-    provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
-    if provider == "meta_cloud":
-        return await meta_whatsapp_send_text(t, to_e164, text)
-    client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
-    if not client_t:
-        raise RuntimeError("Twilio no configurado para el tenant")
-    _, _, wa_from, _ = twilio_cfg_from_tenant(t)
-    msg = await asyncio.to_thread(
-        client_t.messages.create,
-        from_=wa_from,
-        to=f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164,
-        body=text
-    )
-    return {"sid": msg.sid}
+async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str, category: Optional[str] = None) -> dict:
+    is_utility = str(category or "").strip().lower() == "utility"
+    if is_utility:
+        await reserve_utility_message(tenant_slug)
+    try:
+        t = await fetch_tenant(tenant_slug)
+        provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
+        if provider == "meta_cloud":
+            return await meta_whatsapp_send_text(t, to_e164, text)
+        client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
+        if not client_t:
+            raise RuntimeError("Twilio no configurado para el tenant")
+        _, _, wa_from, _ = twilio_cfg_from_tenant(t)
+        msg = await asyncio.to_thread(
+            client_t.messages.create,
+            from_=wa_from,
+            to=f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164,
+            body=text
+        )
+        return {"sid": msg.sid}
+    except Exception:
+        if is_utility:
+            await release_utility_message(tenant_slug)
+        raise
 
 async def twilio_send_sms(tenant_slug: str, to_e164: str, text: str) -> dict:
     t = await fetch_tenant(tenant_slug)
