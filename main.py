@@ -8453,7 +8453,7 @@ async def stripe_catalog_list(current=Depends(require_user)):
 
 @app.post("/v1/admin/catalog/products")
 async def stripe_catalog_create(body: dict, current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, product_limit = await _get_current_stripe_catalog_context(current)
     name = str(body.get("name") or "").strip()
     description = str(body.get("description") or "").strip()
     image = str(body.get("image") or "").strip()
@@ -8496,7 +8496,7 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
 
 @app.put("/v1/admin/catalog/products/{product_id}")
 async def stripe_catalog_update(product_id: str, body: dict, current=Depends(require_user)):
-    tenant, acct = await _get_current_stripe_catalog_context(current)
+    tenant, acct, _ = await _get_current_stripe_catalog_context(current)
     name = str(body.get("name") or "").strip()
     description = str(body.get("description") or "").strip()
     image = str(body.get("image") or "").strip()
