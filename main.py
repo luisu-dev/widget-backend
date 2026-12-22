@@ -8926,7 +8926,7 @@ Tenant/Negocio: {business_slug}
 Por favor, cambia tu contraseña después del primer inicio de sesión.
 
 Próximos pasos:
-1. Inicia sesión en https://acidia.app/login
+1. Inicia sesión en {SITE_URL}/login
 2. Ve a la sección "Integraciones"
 3. Conecta tu página de Facebook/Instagram
 4. Configura tu WhatsApp en la configuración
@@ -8949,7 +8949,7 @@ El equipo de AcidIA
         # Email a nosotros (administradores)
         admin_email = ADMIN_EMAIL
         admin_email_body = f"""
-Nuevo cliente registrado en ZIA
+Nuevo cliente registrado en AcidIA
 
 Detalles del cliente:
 - Nombre: {full_name}
@@ -8959,7 +8959,7 @@ Detalles del cliente:
 - Slug: {business_slug}
 - WhatsApp: {whatsapp or 'No proporcionado'}
 - Website: {website or 'No proporcionado'}
-- Plan: {plan.capitalize()}
+- Paquete: {get_plan_definition(canonical_plan)['name']}
 
 Stripe:
 - Session ID: {stripe_session_id}
@@ -8972,7 +8972,7 @@ User ID: {user_id}
 
         await send_email_notification(
             to_email=admin_email,
-            subject=f"Nuevo cliente: {business_name} ({plan})",
+            subject=f"Nuevo cliente AcidIA: {business_name} ({canonical_plan})",
             body=admin_email_body
         )
 
