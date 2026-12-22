@@ -17,6 +17,8 @@ jobs:
           python-version: "3.11"
       - name: Install backend dependencies
         run: pip install -r requirements.txt
+      - name: Compile backend modules
+        run: python -m compileall -q .
       - name: Run backend tests
         run: python -m unittest discover -s tests -v
 
