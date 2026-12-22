@@ -1705,7 +1705,7 @@ class OnboardingUpdateIn(BaseModel):
     step: Optional[int] = Field(default=None, ge=0, le=3)
     business_name: Optional[str] = Field(default=None, max_length=160)
     assistant_tone: Optional[str] = Field(default=None, max_length=80)
-    contact_email: Optional[EmailStr] = None
+    contact_email: Optional[str] = Field(default=None, max_length=254)
     contact_phone: Optional[str] = Field(default=None, max_length=40)
     notification_phone: Optional[str] = Field(default=None, max_length=40)
     whatsapp_business_phone: Optional[str] = Field(default=None, max_length=40)
@@ -4383,6 +4383,8 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
     completed = bool(updates.pop("completed", False))
     step = updates.pop("step", None)
     website_type = updates.get("website_type")
+    if updates.get("contact_email") and not is_email(str(updates["contact_email"])):
+        raise HTTPException(400, "El correo de contacto no es válido.")
     if website_type and website_type not in {"existing", "build_with_acidia", "later"}:
         raise HTTPException(400, "Opción de sitio web inválida.")
     if step is not None:
@@ -4393,6 +4395,18 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
     settings["onboarding"] = onboarding
     if onboarding.get("business_name"):
         settings["brand_name"] = onboarding["business_name"]
+    if onboarding.get("assistant_tone"):
+        settings["tone"] = onboarding["assistant_tone"]
+    if onboarding.get("contact_email"):
+        settings["contact_email"] = onboarding["contact_email"]
+    if onboarding.get("contact_phone"):
+        settings["contact_phone"] = onboarding["contact_phone"]
+    if onboarding.get("notification_phone"):
+        settings["orders_notify_phone"] = onboarding["notification_phone"]
+    if onboarding.get("whatsapp_business_phone"):
+        settings["whatsapp_number"] = onboarding["whatsapp_business_phone"]
+    if website_type == "existing" and onboarding.get("website_url"):
+        settings["website"] = onboarding["website_url"]
     if completed:
         settings["onboarding_complete"] = True
         settings["onboarding_completed_at"] = datetime.now(timezone.utc).isoformat()
