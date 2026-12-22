@@ -3825,7 +3825,8 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
     messages = build_messages_with_history(sid, system_prompt)
 
     async def event_generator():
-        try:
+        reservation = None
+        try
             yield sse_event("ok", event="ping")
 
             text_lc = (input.message or "").lower()
@@ -4244,8 +4245,9 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 return
 
             final_text = ""
-            estimated_input_tokens = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
-            output_limit = await ensure_token_budget(tenant, messages)
+            reservation = await ensure_token_budget(tenant, messages)
+            estimated_input_tokens = reservation["estimated_input"]
+            output_limit = reservation["max_output_tokens"]
             client_rt = client.with_options(timeout=60.0)
             stream = None
             for attempt in range(2):
@@ -4278,9 +4280,10 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                     await asyncio.sleep(0)
                 if await request.is_disconnected():
                     if stream_usage:
-                        await record_token_usage(tenant, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
+                        await settle_token_budget(tenant, reservation, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
                     else:
-                        await record_token_usage(tenant, estimated_input_tokens, rough_token_count(final_text))
+                        await settle_token_budget(tenant, reservation, estimated_input_tokens, rough_token_count(final_text))
+                    reservation = None
                     add_message(sid, "assistant", final_text)
                     asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
                     return
@@ -4289,6 +4292,7 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 await record_token_usage(tenant, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
             else:
                 await record_token_usage(tenant, estimated_input_tokens, rough_token_count(final_text))
+            reservation = None
             add_message(sid, "assistant", final_text)
             asyncio.create_task(store_event(tenant or "public", sid, "msg_out", {"text": final_text[:MAX_TEXT_LENGTH]}))
             asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
@@ -4319,6 +4323,11 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
             yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
 
         except Exception as e:
+            if reservation is not None:
+                try:
+                    await settle_token_budget(tenant, reservation, 0, 0)
+                except Exception as release_error:
+                    log.error(f"SSE token reservation release failed: {release_error}")
             log.error(f"SSE ERROR: {e}")
             yield sse_event(json.dumps({"error": str(e)}), event="error")
 
