@@ -909,7 +909,9 @@ async def find_tenant_by_acct(acct_id: str) -> Optional[str]:
     return row[0] if row else None
 
 def _tenant_stripe_acct(t: Optional[dict]) -> str:
-    return str(((t or {}).get("settings") or {}).get("stripe_acct") or "")
+    tenant = t or {}
+    settings = tenant.get("settings") or {}
+    return str(tenant.get("stripe_acct") or settings.get("stripe_acct") or "")
 
 def _tenant_stripe_prices(t: Optional[dict]) -> dict:
     return ((t or {}).get("settings") or {}).get("stripe_prices") or {}
@@ -1679,7 +1681,7 @@ async def fetch_tenant(slug: str) -> Optional[dict]:
         return None
     async with db_engine.connect() as conn:
         row = (await conn.execute(
-            text("SELECT slug, name, whatsapp, settings FROM tenants WHERE slug=:slug"),
+            text("SELECT slug, name, whatsapp, settings, stripe_acct FROM tenants WHERE slug=:slug"),
             {"slug": slug}
         )).first()
     return dict(row._mapping) if row else None
