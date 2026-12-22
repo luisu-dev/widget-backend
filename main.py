@@ -8621,7 +8621,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
 
 
 @app.get("/v1/admin/shopify/order-webhook-url")
-async def shopify_order_webhook_url(current = Depends(require_user)):
+async def shopify_order_webhook_url(current = Depends(require_feature("shopify"))):
     """Devuelve la URL del webhook de órdenes de Shopify y las instrucciones de configuración."""
     tenant_slug = current["tenant_slug"]
     backend_url = os.getenv("BACKEND_URL", "https://acidia.app")
