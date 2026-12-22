@@ -651,8 +651,13 @@ function Dashboard() {
   const selectedContentUrl = selectedConversation ? conversationUrl(selectedConversation) : '';
   const tokenUsed = Number(usage?.usage?.input_tokens || 0) + Number(usage?.usage?.output_tokens || 0);
   const tokenLimit = Number(usage?.limits?.tokens_total_monthly || 1000000);
+  const inputTokenUsed = Number(usage?.usage?.input_tokens || 0);
+  const inputTokenLimit = Number(usage?.limits?.tokens_input_monthly || 900000);
+  const outputTokenUsed = Number(usage?.usage?.output_tokens || 0);
+  const outputTokenLimit = Number(usage?.limits?.tokens_output_monthly || 100000);
   const utilityUsed = Number(usage?.usage?.whatsapp_utility_messages || 0);
   const utilityLimit = Number(usage?.limits?.whatsapp_utility_monthly || (profile?.plan === 'ecommerce' ? 300 : 200));
+  const periodEnd = usage?.period_end ? new Date(usage.period_end).toLocaleDateString('es-MX') : null;
 
   // ─── Render ──────────────────────────────────────────────────────────────────
   return (
@@ -769,9 +774,13 @@ function Dashboard() {
             <p className="text-[11px] uppercase tracking-[.08em] font-semibold" style={{ color: 'var(--md-on-surface-variant)' }}>Paquete activo</p>
             <p className="text-lg font-semibold mt-1" style={{ color: 'var(--md-on-surface)' }}>{profile.plan === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</p>
             <p className="text-xs mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>{profile.plan === 'ecommerce' ? 'Shopify y Mercado Libre incluidos' : 'Catálogo interno incluido · Shopify y Mercado Libre no incluidos'}</p>
-            <p className="text-xs mt-2" style={{ color: 'var(--md-on-surface-variant)' }}>Tokens: {tokenUsed.toLocaleString('es-MX')} / {tokenLimit.toLocaleString('es-MX')} · WhatsApp Utility: {utilityUsed} / {utilityLimit}</p>
+            <div className="text-xs mt-2 space-y-1" style={{ color: 'var(--md-on-surface-variant)' }}>
+              <p>Tokens de entrada: {inputTokenUsed.toLocaleString('es-MX')} / {inputTokenLimit.toLocaleString('es-MX')}</p>
+              <p>Tokens de salida: {outputTokenUsed.toLocaleString('es-MX')} / {outputTokenLimit.toLocaleString('es-MX')}</p>
+              <p>WhatsApp Utility: {utilityUsed} / {utilityLimit}{periodEnd ? ` · Reinicio: ${periodEnd}` : ''}</p>
+            </div>
             <div className="h-1.5 rounded-full overflow-hidden mt-2 max-w-[420px]" style={{ background: 'var(--md-outline-variant)' }}>
-              <div className="h-full rounded-full" style={{ width: '${Math.min(100, tokenLimit ? tokenUsed / tokenLimit * 100 : 0)}%', background: 'var(--md-primary)' }} />
+              <div className="h-full rounded-full" style={{ width: `${Math.min(100, tokenLimit ? tokenUsed / tokenLimit * 100 : 0)}%`, background: 'var(--md-primary)' }} />
             </div>
           </div>
           <span className="text-xs px-3 py-1.5 rounded-full" style={{ background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }}>Integraciones opcionales · puedes conectarlas después</span>
@@ -806,6 +815,7 @@ function Dashboard() {
         {activeTab === 'integrations' && (
           <Integrations
             token={token}
+            planKey={profile.plan || 'starter_web'}
             onConnectionChange={() => {
               fetchProfile(false);
               fetchFacebookPages();
