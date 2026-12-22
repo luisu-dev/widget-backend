@@ -1555,7 +1555,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
           </div>
         </button>
 
-        {activeSection === 'shopify' && (
+        {shopifyExpanded && (
           <div className="px-6 py-5 border-t border-white/10 bg-black/20 space-y-5">
 
             {shopifyFeedback && (
