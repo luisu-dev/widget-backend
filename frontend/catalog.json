@@ -131,7 +131,7 @@
           "items": [
             "Setup Stripe Connect Express (onboarding + conexión de cuenta)",
             "Configuración de Checkout y pruebas en test/live",
-            "Carga/normalización de hasta 500 productos desde catalog_url (JSON)",
+            "Gestión desde AcidIA de hasta 20 productos activos directamente en Stripe",
             "Actualización de catálogos y soporte para price_id/product_id",
             "Mantenimiento mensual opcional a definir"
           ]
