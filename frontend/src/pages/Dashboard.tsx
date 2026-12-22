@@ -225,6 +225,7 @@ function Dashboard() {
   const navigate = useNavigate();
   const [token, setToken] = useState(() => localStorage.getItem('zia_token') || '');
   const [profile, setProfile] = useState<Profile | null>(null);
+  const [usage, setUsage] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [activeTab, setActiveTab] = useState('integrations');
@@ -256,6 +257,8 @@ function Dashboard() {
       if (!res.ok) throw new Error('Sesión inválida');
       const data = await res.json();
       setProfile(data);
+      const usageResponse = await fetch(`${API_BASE}/auth/usage`, { headers: { Authorization: `Bearer ${token}` } });
+      if (usageResponse.ok) setUsage(await usageResponse.json());
     } catch (err) {
       console.error(err);
       localStorage.removeItem('zia_token');
@@ -645,6 +648,10 @@ function Dashboard() {
         ? 'Messenger'
         : t('dashboard.session');
   const selectedContentUrl = selectedConversation ? conversationUrl(selectedConversation) : '';
+  const tokenUsed = Number(usage?.usage?.input_tokens || 0) + Number(usage?.usage?.output_tokens || 0);
+  const tokenLimit = Number(usage?.limits?.tokens_total_monthly || 1000000);
+  const utilityUsed = Number(usage?.usage?.whatsapp_utility_messages || 0);
+  const utilityLimit = Number(usage?.limits?.whatsapp_utility_monthly || (profile?.plan === 'ecommerce' ? 300 : 200));
 
   // ─── Render ──────────────────────────────────────────────────────────────────
   return (
@@ -761,6 +768,10 @@ function Dashboard() {
             <p className="text-[11px] uppercase tracking-[.08em] font-semibold" style={{ color: 'var(--md-on-surface-variant)' }}>Paquete activo</p>
             <p className="text-lg font-semibold mt-1" style={{ color: 'var(--md-on-surface)' }}>{profile.plan === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</p>
             <p className="text-xs mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>{profile.plan === 'ecommerce' ? 'Shopify y Mercado Libre incluidos' : 'Catálogo interno incluido · Shopify y Mercado Libre no incluidos'}</p>
+            <p className="text-xs mt-2" style={{ color: 'var(--md-on-surface-variant)' }}>Tokens: {tokenUsed.toLocaleString('es-MX')} / {tokenLimit.toLocaleString('es-MX')} · WhatsApp Utility: {utilityUsed} / {utilityLimit}</p>
+            <div className="h-1.5 rounded-full overflow-hidden mt-2 max-w-[420px]" style={{ background: 'var(--md-outline-variant)' }}>
+              <div className="h-full rounded-full" style={{ width: '${Math.min(100, tokenLimit ? tokenUsed / tokenLimit * 100 : 0)}%', background: 'var(--md-primary)' }} />
+            </div>
           </div>
           <span className="text-xs px-3 py-1.5 rounded-full" style={{ background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }}>Integraciones opcionales · puedes conectarlas después</span>
         </section>
