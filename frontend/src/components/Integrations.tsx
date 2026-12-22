@@ -262,6 +262,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       if (!res.ok) throw new Error(data.detail || 'Error al conectar con Shopify');
       setShopifyFeedback({ type: 'success', text: data.message });
       setShopifyStatus({ connected: true, shopName: data.shop_name, domain: data.domain });
+      fetchCatalogSource();
       setShopifyForm({ domain: '', adminToken: '', storefrontToken: '', storeUrl: '', tokenType: 'admin' });
       onConnectionChange();
     } catch (err: any) {
@@ -281,6 +282,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       });
       setShopifyStatus({ connected: false });
       setShopifyProducts([]);
+      fetchCatalogSource();
       setShopifyFeedback({ type: 'success', text: 'Shopify desconectado.' });
       onConnectionChange();
     } catch {
@@ -1301,18 +1303,6 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
             <div className="border-t border-white/10"></div>
 
-            {/* Shopify */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="text-sm font-medium text-white">Shopify</h4>
-                <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
-              </div>
-              <p className="text-xs text-gray-400">
-                {t('integrations.shopify_desc')}
-              </p>
-            </div>
-
-            <div className="border-t border-white/10"></div>
 
             {/* Catálogo de productos: Stripe o Shopify */}
             <div className="space-y-4">
