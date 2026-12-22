@@ -151,6 +151,9 @@ TWILIO_VALIDATE_SIGNATURE = as_bool(os.getenv("TWILIO_VALIDATE_SIGNATURE"), True
 # Resend (Email Service)
 SHOPIFY_CLIENT_ID     = os.getenv("SHOPIFY_CLIENT_ID", "").strip()
 SHOPIFY_CLIENT_SECRET = os.getenv("SHOPIFY_CLIENT_SECRET", "").strip()
+MERCADOLIBRE_CLIENT_ID = os.getenv("MERCADOLIBRE_CLIENT_ID", "").strip()
+MERCADOLIBRE_CLIENT_SECRET = os.getenv("MERCADOLIBRE_CLIENT_SECRET", "").strip()
+MERCADOLIBRE_REDIRECT_URI = os.getenv("MERCADOLIBRE_REDIRECT_URI", "").strip()
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 if RESEND_API_KEY:
@@ -1696,6 +1699,10 @@ class OnboardingUpdateIn(BaseModel):
     website_type: Optional[str] = None
     website_url: Optional[str] = Field(default=None, max_length=500)
     completed: bool = False
+
+class MercadoLibreAnswerIn(BaseModel):
+    question_id: int = Field(gt=0)
+    text: str = Field(min_length=1, max_length=2000)
 
 
 class TenantSettingsUpdate(BaseModel):
@@ -7932,6 +7939,173 @@ async def shopify_list_products(current = Depends(require_feature("shopify"))):
         "products": [_format_product_card(p) for p in items],
     }
 
+
+
+# ── Mercado Libre: OAuth, preguntas y respuestas ──────────────────────
+async def _mercadolibre_access_token(tenant_slug: str) -> tuple[dict, str]:
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = (tenant.get("settings") or {}).copy()
+    access_token = (settings.get("mercadolibre_access_token") or "").strip()
+    refresh_token = (settings.get("mercadolibre_refresh_token") or "").strip()
+    expires_at = settings.get("mercadolibre_expires_at")
+    if not refresh_token:
+        raise HTTPException(400, "Mercado Libre no está conectado.")
+    try:
+        expiry = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00")) if expires_at else datetime.min.replace(tzinfo=timezone.utc)
+    except Exception:
+        expiry = datetime.min.replace(tzinfo=timezone.utc)
+    if not access_token or expiry <= datetime.now(timezone.utc) + timedelta(minutes=2):
+        if not MERCADOLIBRE_CLIENT_ID or not MERCADOLIBRE_CLIENT_SECRET:
+            raise HTTPException(503, "Credenciales OAuth de Mercado Libre no configuradas.")
+        async with httpx.AsyncClient(timeout=15.0) as cx:
+            response = await cx.post("https://api.mercadolibre.com/oauth/token", data={
+                "grant_type": "refresh_token",
+                "client_id": MERCADOLIBRE_CLIENT_ID,
+                "client_secret": MERCADOLIBRE_CLIENT_SECRET,
+                "refresh_token": refresh_token,
+            })
+        if response.status_code >= 400:
+            log.error("Mercado Libre token refresh failed tenant=%s status=%s", tenant_slug, response.status_code)
+            raise HTTPException(502, "No se pudo renovar la conexión con Mercado Libre.")
+        token_data = response.json()
+        settings.update({
+            "mercadolibre_access_token": token_data.get("access_token", ""),
+            "mercadolibre_refresh_token": token_data.get("refresh_token") or refresh_token,
+            "mercadolibre_expires_at": (datetime.now(timezone.utc) + timedelta(seconds=int(token_data.get("expires_in") or 21600))).isoformat(),
+        })
+        await merge_tenant_settings(tenant_slug, {
+            "mercadolibre_access_token": settings["mercadolibre_access_token"],
+            "mercadolibre_refresh_token": settings["mercadolibre_refresh_token"],
+            "mercadolibre_expires_at": settings["mercadolibre_expires_at"],
+        })
+        access_token = settings["mercadolibre_access_token"]
+    return tenant, access_token
+
+
+@app.get("/v1/admin/mercadolibre/connect")
+async def mercadolibre_connect(current=Depends(require_feature("mercadolibre"))):
+    if not MERCADOLIBRE_CLIENT_ID:
+        raise HTTPException(503, "MERCADOLIBRE_CLIENT_ID no está configurado.")
+    redirect_uri = MERCADOLIBRE_REDIRECT_URI or (
+        os.getenv("BACKEND_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/") + "/v1/admin/mercadolibre/callback"
+    )
+    if not redirect_uri.startswith("https://"):
+        raise HTTPException(503, "Configura MERCADOLIBRE_REDIRECT_URI con la URL HTTPS pública del callback.")
+    state = jwt.encode({
+        "tenant": current["tenant_slug"],
+        "purpose": "mercadolibre_oauth",
+        "exp": datetime.now(timezone.utc) + timedelta(minutes=10),
+    }, AUTH_SECRET, algorithm="HS256")
+    auth_url = (
+        "https://auth.mercadolibre.com.mx/authorization"
+        f"?response_type=code&client_id={quote_plus(MERCADOLIBRE_CLIENT_ID)}"
+        f"&redirect_uri={quote_plus(redirect_uri)}&state={quote_plus(state)}"
+    )
+    return {"auth_url": auth_url}
+
+
+@app.get("/v1/admin/mercadolibre/callback")
+async def mercadolibre_callback(code: str = Query(...), state: str = Query(...)):
+    from starlette.responses import RedirectResponse
+    try:
+        claims = jwt.decode(state, AUTH_SECRET, algorithms=["HS256"])
+        tenant_slug = claims.get("tenant", "")
+        if claims.get("purpose") != "mercadolibre_oauth" or not valid_slug(tenant_slug):
+            raise ValueError("invalid state")
+    except Exception:
+        raise HTTPException(400, "Estado OAuth de Mercado Libre inválido o expirado.")
+    if not MERCADOLIBRE_CLIENT_ID or not MERCADOLIBRE_CLIENT_SECRET:
+        raise HTTPException(503, "Credenciales OAuth de Mercado Libre no configuradas.")
+    redirect_uri = MERCADOLIBRE_REDIRECT_URI or (
+        os.getenv("BACKEND_URL", os.getenv("RENDER_EXTERNAL_URL", "")).rstrip("/") + "/v1/admin/mercadolibre/callback"
+    )
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.post("https://api.mercadolibre.com/oauth/token", data={
+            "grant_type": "authorization_code",
+            "client_id": MERCADOLIBRE_CLIENT_ID,
+            "client_secret": MERCADOLIBRE_CLIENT_SECRET,
+            "code": code,
+            "redirect_uri": redirect_uri,
+        })
+    if response.status_code >= 400:
+        log.error("Mercado Libre OAuth exchange failed status=%s", response.status_code)
+        return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_error=oauth_failed")
+    token_data = response.json()
+    access_token = token_data.get("access_token", "")
+    if not access_token:
+        return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_error=missing_token")
+    async with httpx.AsyncClient(timeout=10.0) as cx:
+        user_response = await cx.get("https://api.mercadolibre.com/users/me", headers={"Authorization": f"Bearer {access_token}"})
+    user_data = user_response.json() if user_response.status_code < 400 else {}
+    await merge_tenant_settings(tenant_slug, {
+        "mercadolibre_access_token": access_token,
+        "mercadolibre_refresh_token": token_data.get("refresh_token", ""),
+        "mercadolibre_expires_at": (datetime.now(timezone.utc) + timedelta(seconds=int(token_data.get("expires_in") or 21600))).isoformat(),
+        "mercadolibre_user_id": token_data.get("user_id") or user_data.get("id"),
+        "mercadolibre_nickname": user_data.get("nickname", ""),
+        "mercadolibre_site_id": user_data.get("site_id", "MLM"),
+    })
+    return RedirectResponse(f"{FRONTEND_BASE_URL}/dashboard?mercadolibre_connected=true")
+
+
+@app.get("/v1/admin/mercadolibre/status")
+async def mercadolibre_status(current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    return {
+        "connected": bool(settings.get("mercadolibre_refresh_token")),
+        "nickname": settings.get("mercadolibre_nickname", ""),
+        "user_id": settings.get("mercadolibre_user_id"),
+        "site_id": settings.get("mercadolibre_site_id", "MLM"),
+    }
+
+
+@app.post("/v1/admin/mercadolibre/disconnect")
+async def mercadolibre_disconnect(current=Depends(require_feature("mercadolibre"))):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    settings = (tenant or {}).get("settings") or {}
+    keys = [
+        "mercadolibre_access_token", "mercadolibre_refresh_token", "mercadolibre_expires_at",
+        "mercadolibre_user_id", "mercadolibre_nickname", "mercadolibre_site_id",
+    ]
+    await merge_tenant_settings(current["tenant_slug"], {key: None for key in keys})
+    return {"ok": True}
+
+
+@app.get("/v1/admin/mercadolibre/questions")
+async def mercadolibre_questions(current=Depends(require_feature("mercadolibre"))):
+    tenant, access_token = await _mercadolibre_access_token(current["tenant_slug"])
+    settings = (tenant.get("settings") or {})
+    seller_id = settings.get("mercadolibre_user_id")
+    if not seller_id:
+        raise HTTPException(400, "No se pudo identificar la cuenta vendedora de Mercado Libre.")
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.get(
+            "https://api.mercadolibre.com/questions/search",
+            params={"seller_id": seller_id, "status": "UNANSWERED", "sort_fields": "date_created", "sort_types": "DESC"},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+    if response.status_code >= 400:
+        log.error("Mercado Libre questions failed tenant=%s status=%s", current["tenant_slug"], response.status_code)
+        raise HTTPException(502, "No se pudieron consultar las preguntas de Mercado Libre.")
+    return response.json()
+
+
+@app.post("/v1/admin/mercadolibre/answer")
+async def mercadolibre_answer(body: MercadoLibreAnswerIn, current=Depends(require_feature("mercadolibre"))):
+    _, access_token = await _mercadolibre_access_token(current["tenant_slug"])
+    async with httpx.AsyncClient(timeout=15.0) as cx:
+        response = await cx.post(
+            "https://api.mercadolibre.com/answers",
+            json={"question_id": body.question_id, "text": body.text.strip()},
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+        )
+    if response.status_code >= 400:
+        log.warning("Mercado Libre answer failed tenant=%s status=%s", current["tenant_slug"], response.status_code)
+        raise HTTPException(502, "Mercado Libre no aceptó la respuesta.")
+    return {"ok": True, "answer": response.json()}
 
 
 # ── Catálogo interno administrado por AcidIA (Stripe Connect) ──────────
