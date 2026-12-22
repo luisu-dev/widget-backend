@@ -87,6 +87,7 @@ export default function Register() {
     name: string
     subtitle: string
     price: string
+    firstPayment: string
     features: string[]
   }> = [
     {
@@ -94,6 +95,7 @@ export default function Register() {
       name: 'Starter Web',
       subtitle: 'Tu presencia digital con automatización.',
       price: '$2,500 MXN / mes',
+      firstPayment: '$4,500 MXN',
       features: ['Setup único: $2,000 MXN', 'Sitio web de hasta 5 secciones', 'Catálogo interno de hasta 20 productos', 'Facebook e Instagram', '200 mensajes Utility de WhatsApp al mes', 'Google Calendar y pagos', '1 millón de tokens al mes']
     },
     {
@@ -101,6 +103,7 @@ export default function Register() {
       name: 'E-commerce',
       subtitle: 'Operación comercial conectada.',
       price: '$4,000 MXN / mes',
+      firstPayment: '$7,000 MXN',
       features: ['Setup único: $3,000 MXN', 'Todo lo incluido en Starter Web', 'Shopify y Mercado Libre', 'Carga de hasta 100 productos', 'Sincronización de inventario con Sheets', '300 mensajes Utility de WhatsApp al mes', '1 millón de tokens al mes']
     }
   ]
@@ -312,6 +315,9 @@ export default function Register() {
                         style={{ color: selected ? 'var(--md-on-primary-container)' : 'var(--md-on-surface-variant)' }}
                       >
                         {t('register.tax')}
+                      </p>
+                      <p className="text-[12px] font-semibold mb-3" style={{ color: selected ? 'var(--md-on-primary-container)' : 'var(--md-on-surface)' }}>
+                        Primer pago: {plan.firstPayment}
                       </p>
                       <ul className="space-y-1.5">
                         {plan.features.map((f) => (
