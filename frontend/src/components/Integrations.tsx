@@ -119,7 +119,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
     fetchTenants();
     fetchConnectedPagesCount();
     fetchGoogleCalendarSettings();
-    fetchShopifyStatus();
+    if (canUseEcommerce) fetchShopifyStatus();
     fetchCatalogSource();
   }, []);
 
@@ -313,17 +313,16 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
 
   const fetchShopifyStatus = async () => {
     try {
-      const res = await fetch(`${API_BASE}/v1/admin/tenant/settings`, {
+      const res = await fetch(`${API_BASE}/v1/admin/shopify/status`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await res.json();
-        const settings = data.settings || {};
-        if (settings.shopify_domain && (settings.shopify_storefront_token || settings.shopify_admin_token)) {
-          setShopifyStatus({ connected: true, domain: settings.shopify_domain, shopName: settings.shopify_shop_name });
-        } else {
-          setShopifyStatus({ connected: false });
-        }
+        setShopifyStatus({
+          connected: Boolean(data.connected),
+          domain: data.domain || undefined,
+          shopName: data.shop_name || undefined,
+        });
       }
     } catch (error) {
       console.error('Error fetching Shopify status:', error);
