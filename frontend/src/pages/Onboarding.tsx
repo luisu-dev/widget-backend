@@ -43,7 +43,7 @@ export default function Onboarding() {
         if (profile.onboarding_complete) { navigate('/dashboard', { replace: true }); return }
         const saved = profile.onboarding || {}
         setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : 'starter_web')
-        setData(prev => ({ ...prev, ...saved }))
+        setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
         setStep(Number(profile.onboarding_step || 0))
       })
       .catch(err => setError(err.message || 'Ocurrió un error.'))
@@ -101,7 +101,9 @@ export default function Onboarding() {
             <div className="md-field"><label>Correo de contacto</label><input type="email" value={data.contact_email} onChange={e => update('contact_email', e.target.value)} placeholder="contacto@empresa.com" /></div>
             <div className="md-field"><label>Teléfono de contacto</label><input type="tel" value={data.contact_phone} onChange={e => update('contact_phone', e.target.value)} placeholder="+52..." /></div>
             <div className="md-field"><label>Número para notificaciones</label><input type="tel" value={data.notification_phone} onChange={e => update('notification_phone', e.target.value)} placeholder="Puede ser el mismo de contacto" /></div>
+            <button type="button" onClick={() => update('notification_phone', data.contact_phone)} className="text-xs underline text-left" style={{ color: 'var(--md-primary)' }}>Usar el mismo número de contacto para notificaciones</button>
             <div className="md-field"><label>Número de WhatsApp Business (si es distinto)</label><input type="tel" value={data.whatsapp_business_phone} onChange={e => update('whatsapp_business_phone', e.target.value)} placeholder="+52..." /></div>
+            <button type="button" onClick={() => update('whatsapp_business_phone', data.contact_phone)} className="text-xs underline text-left" style={{ color: 'var(--md-primary)' }}>Usar el mismo número de contacto para WhatsApp Business</button>
           </>}
 
           {step === 1 && <div className="space-y-3">
