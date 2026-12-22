@@ -8106,6 +8106,9 @@ async def _mercadolibre_access_token(tenant_slug: str) -> tuple[dict, str]:
     if not tenant:
         raise HTTPException(404, "Tenant no encontrado")
     settings = (tenant.get("settings") or {}).copy()
+    from plan_entitlements import has_feature
+    if not has_feature(settings.get("plan_key") or "starter_web", "mercadolibre"):
+        raise HTTPException(403, "Mercado Libre no está incluido en el paquete de este tenant.")
     access_token = (settings.get("mercadolibre_access_token") or "").strip()
     refresh_token = (settings.get("mercadolibre_refresh_token") or "").strip()
     expires_at = settings.get("mercadolibre_expires_at")
@@ -8277,6 +8280,9 @@ async def handle_mercadolibre_approval_command(tenant_slug: str, from_number: st
         return None
     tenant = await fetch_tenant(tenant_slug)
     settings = (tenant or {}).get("settings") or {}
+    from plan_entitlements import has_feature
+    if not tenant or not has_feature(settings.get("plan_key") or "starter_web", "mercadolibre"):
+        return "Mercado Libre no está incluido en el paquete de este negocio."
     onboarding = settings.get("onboarding") or {}
     authorized_phone = onboarding.get("notification_phone") or settings.get("orders_notify_phone") or settings.get("contact_phone")
     if not authorized_phone or norm_phone(str(authorized_phone)) != norm_phone(from_number):
