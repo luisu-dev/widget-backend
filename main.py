@@ -4112,7 +4112,7 @@ async def get_user_tenants(current = Depends(require_user)):
         # Obtener todos los tenants del usuario
         result = await conn.execute(
             text("""
-                SELECT slug, name, whatsapp, settings, stripe_acct, catalog_url, web_domains
+                SELECT slug, name, whatsapp, settings, stripe_acct, web_domains
                 FROM tenants
                 WHERE owner_user_id = :user_id
                 ORDER BY name
@@ -4149,7 +4149,7 @@ async def get_user_tenants(current = Depends(require_user)):
             tenant_data["integrations"] = {
                 "facebook": fb_count > 0,
                 "stripe": bool(tenant_data.get("stripe_acct")),
-                "catalog": bool(tenant_data.get("catalog_url")),
+                "catalog": bool(tenant_data.get("stripe_acct") or (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))),
                 "web": len(tenant_data.get("web_domains", [])) > 0 if tenant_data.get("web_domains") else False,
                 "whatsapp": has_twilio or bool(tenant_data.get("whatsapp")),
                 "google_calendar": has_google_calendar,
@@ -8734,7 +8734,7 @@ async def admin_list_all_tenants(request: Request):
 
     async with db_engine.connect() as conn:
         result = await conn.execute(text("""
-            SELECT t.id, t.slug, t.name, t.whatsapp, t.settings, t.created_at,
+            SELECT t.id, t.slug, t.name, t.whatsapp, t.settings, t.stripe_acct, t.created_at,
                    u.email AS owner_email
             FROM tenants t
             LEFT JOIN users u ON u.tenant_slug = t.slug AND u.role = 'tenant_admin'
@@ -8753,9 +8753,9 @@ async def admin_list_all_tenants(request: Request):
             fb_count = fb_result.scalar()
             d["integrations"] = {
                 "facebook": fb_count > 0,
-                "stripe": bool(settings.get("stripe_acct")),
+                "stripe": bool(d.get("stripe_acct") or settings.get("stripe_acct")),
                 "whatsapp": bool(settings.get("twilio_whatsapp_from") or d.get("whatsapp")),
-                "catalog": bool(settings.get("catalog_url")),
+                "catalog": bool(d.get("stripe_acct") or settings.get("stripe_acct") or (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))),
                 "google_calendar": bool(settings.get("google_calendar_enabled")),
             }
             d["bot_enabled"] = settings.get("bot_enabled", True)
