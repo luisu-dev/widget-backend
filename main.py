@@ -400,8 +400,10 @@ def _usage_period_start(now: Optional[datetime] = None) -> datetime:
 
 async def get_tenant_usage(tenant_slug: str) -> dict:
     period_start = _usage_period_start()
-    if not db_engine or not tenant_slug:
+    if not tenant_slug:
         return {"period_start": period_start, "input_tokens": 0, "output_tokens": 0, "whatsapp_utility_messages": 0}
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "El control de consumo no está disponible temporalmente."})
     async with db_engine.connect() as conn:
         row = (await conn.execute(text("""
             SELECT input_tokens, output_tokens, whatsapp_utility_messages
@@ -418,8 +420,10 @@ async def get_tenant_usage(tenant_slug: str) -> dict:
 
 async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> int:
     """Return the maximum output tokens allowed for this request; reject exhausted tenants."""
-    if not tenant_slug or not db_engine:
+    if not tenant_slug:
         return 4096
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos validar tu límite mensual en este momento. Intenta más tarde."})
     tenant = await fetch_tenant(tenant_slug)
     settings = (tenant or {}).get("settings") or {}
     plan_key = settings.get("plan_key") or "starter_web"
@@ -442,8 +446,10 @@ async def ensure_token_budget(tenant_slug: str, messages: list[dict]) -> int:
 
 
 async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens: int) -> None:
-    if not db_engine or not tenant_slug or (input_tokens <= 0 and output_tokens <= 0):
+    if not tenant_slug or (input_tokens <= 0 and output_tokens <= 0):
         return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos registrar el consumo de tu paquete en este momento."})
     period_start = _usage_period_start()
     async with db_engine.begin() as conn:
         await conn.execute(text("""
@@ -462,8 +468,10 @@ async def record_token_usage(tenant_slug: str, input_tokens: int, output_tokens:
         })
 
 async def reserve_utility_message(tenant_slug: str) -> None:
-    if not db_engine or not tenant_slug:
+    if not tenant_slug:
         return
+    if not db_engine:
+        raise HTTPException(status_code=503, detail={"code": "usage_storage_unavailable", "message": "No podemos validar tus mensajes Utility en este momento."})
     tenant = await fetch_tenant(tenant_slug)
     plan_key = ((tenant or {}).get("settings") or {}).get("plan_key") or "starter_web"
     limit = get_limit(plan_key, "whatsapp_utility_monthly")
