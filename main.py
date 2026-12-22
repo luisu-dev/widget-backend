@@ -4444,6 +4444,11 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
             subject=f"Solicitud de sitio web AcidIA: {tenant.get('name')}",
             body=f"El cliente {tenant.get('name')} ({current.get('email')}) solicitó que AcidIA desarrolle su sitio web.\nURL actual: {onboarding.get('website_url') or 'No proporcionada'}",
         )
+        await send_email_notification(
+            to_email=(onboarding.get("contact_email") or current.get("email") or "").strip(),
+            subject="Recibimos tu solicitud de sitio web - AcidIA",
+            body=f"Hola, recibimos tu solicitud para desarrollar el sitio web de {onboarding.get('business_name') or tenant.get('name')}. El equipo de AcidIA se pondrá en contacto contigo para coordinar los siguientes pasos.",
+        )
     return {
         "ok": True,
         "onboarding_complete": bool(settings.get("onboarding_complete", False)),
