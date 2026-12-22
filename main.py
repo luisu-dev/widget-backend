@@ -9305,67 +9305,80 @@ async def create_pre_registration(body: PreRegistrationIn):
             }
         )
 
-    # Usar la cuenta de la plataforma directamente (sin Stripe Connect)
-    t = await fetch_tenant("acidia")
-    if not t:
-        raise HTTPException(500, "Tenant de procesamiento de pagos no configurado")
+    # Usar la cuenta de la plataforma directamente (sin Stripe Connect).
+    # Si Stripe falla, liberar el slug reservado para que el cliente pueda reintentar.
+    try:
+        t = await fetch_tenant("acidia")
+        if not t:
+            raise HTTPException(503, "Tenant de procesamiento de pagos no configurado")
 
-    line_items = []
-    if canonical_plan:
-        # Los precios se resuelven en servidor: mensualidad + setup único.
+        line_items = []
         prices = _tenant_stripe_prices(t)
         if canonical_plan not in prices:
             prices = await ensure_platform_prices(t)
         line_items.append({"price": prices[canonical_plan], "quantity": 1})
+
         setup_amounts = {"starter_web": 200_000, "ecommerce": 300_000}
         settings = (t.get("settings") or {}).copy()
         setup_prices = settings.get("platform_setup_prices", {})
         setup_price_id = setup_prices.get(canonical_plan)
         try:
             setup_price = stripe.Price.retrieve(setup_price_id) if setup_price_id else None
-            if not setup_price or setup_price.unit_amount != setup_amounts[canonical_plan] or getattr(setup_price, "recurring", None):
+            if (
+                not setup_price
+                or setup_price.unit_amount != setup_amounts[canonical_plan]
+                or getattr(setup_price, "recurring", None)
+            ):
                 raise ValueError("setup price missing or stale")
         except Exception:
             setup_product = stripe.Product.create(name=f"AcidIA – Setup {canonical_plan}")
-            setup_price = stripe.Price.create(product=setup_product.id, currency="mxn", unit_amount=setup_amounts[canonical_plan])
+            setup_price = stripe.Price.create(
+                product=setup_product.id,
+                currency="mxn",
+                unit_amount=setup_amounts[canonical_plan],
+            )
             setup_price_id = setup_price.id
             setup_prices[canonical_plan] = setup_price_id
             await merge_tenant_settings("acidia", {"platform_setup_prices": setup_prices})
         line_items.append({"price": setup_price_id, "quantity": 1})
 
-    if not line_items:
-        raise HTTPException(400, "No hay productos válidos para pagar")
-
-    line_items_summary = json.dumps(line_items)[:450]
-
-    # Crear sesión de Stripe directamente en la cuenta de la plataforma
-    session = stripe.checkout.Session.create(
-        mode="subscription",
-        line_items=line_items,
-        success_url=f"{SITE_URL}/bienvenida?session_id={{CHECKOUT_SESSION_ID}}",
-        cancel_url=f"{SITE_URL}/pago-cancelado?registration_id={registration_id}",
-        customer_email=body.email,
-        metadata={
-            "registration_id": registration_id,
-            "business_slug": business_slug,
-            "plan": canonical_plan or body.plan,
-            "price_id": "",
-            "line_items": line_items_summary,
-            "plan_key": canonical_plan or "",
-            "is_new_tenant": "true"
-        },
-    )
-
-    # Actualizar el pre-registro con el session_id de Stripe
-    async with db_engine.begin() as conn:
-        await conn.execute(
-            text("""
-                UPDATE pre_registrations
-                SET stripe_session_id = :session_id, updated_at = NOW()
-                WHERE id = :id
-            """),
-            {"session_id": session.id, "id": registration_id}
+        line_items_summary = json.dumps(line_items)[:450]
+        session = stripe.checkout.Session.create(
+            mode="subscription",
+            line_items=line_items,
+            success_url=f"{SITE_URL}/bienvenida?session_id={{CHECKOUT_SESSION_ID}}",
+            cancel_url=f"{SITE_URL}/pago-cancelado?registration_id={registration_id}",
+            customer_email=body.email,
+            metadata={
+                "registration_id": registration_id,
+                "business_slug": business_slug,
+                "plan": canonical_plan,
+                "price_id": "",
+                "line_items": line_items_summary,
+                "plan_key": canonical_plan,
+                "is_new_tenant": "true",
+            },
         )
+
+        async with db_engine.begin() as conn:
+            await conn.execute(
+                text("""
+                    UPDATE pre_registrations
+                    SET stripe_session_id = :session_id, updated_at = NOW()
+                    WHERE id = :id
+                """),
+                {"session_id": session.id, "id": registration_id},
+            )
+    except Exception as exc:
+        await mark_pre_registration_payment_issue(
+            registration_id=registration_id,
+            status="checkout_failed",
+            reason=f"{type(exc).__name__}: {str(exc)[:250]}",
+        )
+        if isinstance(exc, HTTPException):
+            raise
+        log.exception("No se pudo crear la sesión de pago para el pre-registro %s", registration_id)
+        raise HTTPException(502, "No se pudo iniciar el pago. Intenta nuevamente.") from exc
 
     log.info(f"Pre-registro creado: {registration_id} para {business_slug}")
 
