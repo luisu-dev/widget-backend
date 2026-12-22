@@ -4113,6 +4113,8 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 return
 
             final_text = ""
+            estimated_input_tokens = sum(rough_token_count(str(message.get("content") or "")) for message in messages)
+            output_limit = await ensure_token_budget(tenant, messages)
             client_rt = client.with_options(timeout=60.0)
             stream = None
             for attempt in range(2):
@@ -4120,7 +4122,9 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                     stream = client_rt.chat.completions.create(
                         model=OPENAI_MODEL,
                         messages=messages,
-                        stream=True
+                        max_tokens=output_limit,
+                        stream=True,
+                        stream_options={"include_usage": True},
                     )
                     break
                 except Exception as e:
@@ -4131,17 +4135,29 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
             if stream is None:
                 raise RuntimeError("No se pudo iniciar stream")
 
+            stream_usage = None
             for chunk in stream:
-                piece = getattr(chunk.choices[0].delta, "content", None)
+                if getattr(chunk, "usage", None):
+                    stream_usage = chunk.usage
+                choices = getattr(chunk, "choices", None) or []
+                piece = getattr(choices[0].delta, "content", None) if choices else None
                 if piece:
                     final_text += piece
                     yield sse_event(json.dumps({"content": piece}), event="delta")
                     await asyncio.sleep(0)
                 if await request.is_disconnected():
+                    if stream_usage:
+                        await record_token_usage(tenant, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
+                    else:
+                        await record_token_usage(tenant, estimated_input_tokens, rough_token_count(final_text))
                     add_message(sid, "assistant", final_text)
                     asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
                     return
 
+            if stream_usage:
+                await record_token_usage(tenant, int(stream_usage.prompt_tokens or 0), int(stream_usage.completion_tokens or 0))
+            else:
+                await record_token_usage(tenant, estimated_input_tokens, rough_token_count(final_text))
             add_message(sid, "assistant", final_text)
             asyncio.create_task(store_event(tenant or "public", sid, "msg_out", {"text": final_text[:MAX_TEXT_LENGTH]}))
             asyncio.create_task(log_message(tenant or "public", sid, "web", "out", final_text, author="assistant"))
@@ -8171,7 +8187,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
             f"¿Tienes alguna pregunta? Responde este mensaje y te ayudamos."
         )
         try:
-            await twilio_send_whatsapp(tenant, f"+{customer_phone}", msg_customer)
+            await twilio_send_whatsapp(tenant, f"+{customer_phone}", msg_customer, category="utility")
             asyncio.create_task(store_event(tenant, f"shopify:{order_number}", "shopify_order_wa_out", {"to": customer_phone, "order_number": order_number}))
             asyncio.create_task(log_message(tenant, f"shopify:{order_number}", "whatsapp", "out", msg_customer, author="bot"))
             result["customer_notified"] = True
