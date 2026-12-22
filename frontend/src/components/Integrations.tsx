@@ -256,28 +256,32 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
     }
   };
 
-  const answerMercadoLibreQuestion = async (questionId: number) => {
-    const draft = (mercadoLibreDrafts[String(questionId)] || '').trim();
-    if (!draft) return;
+  const requestMercadoLibreApproval = async (question: any) => {
+    const draft = (mercadoLibreDrafts[String(question.id)] || '').trim();
     setMercadoLibreLoading(true);
     setMercadoLibreFeedback(null);
     try {
-      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/answer`, {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/draft`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ question_id: questionId, text: draft })
+        body: JSON.stringify({
+          question_id: Number(question.id),
+          question_text: question.text,
+          item_title: question.item_title || question.item?.title || '',
+          draft_text: draft || undefined
+        })
       });
       const result = await response.json();
-      if (!response.ok) throw new Error(result?.detail || 'Mercado Libre no aceptó la respuesta.');
-      setMercadoLibreFeedback('Respuesta publicada en Mercado Libre.');
-      setMercadoLibreDrafts(prev => ({ ...prev, [String(questionId)]: '' }));
-      fetchMercadoLibreQuestions();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo enviar la propuesta a WhatsApp.');
+      setMercadoLibreFeedback(`Propuesta enviada a ${result.sent_to}. Responde APROBAR ${result.pending_answer_id} o RECHAZAR ${result.pending_answer_id} desde el número autorizado.`);
+      setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: result.draft_text || '' }));
     } catch (error: any) {
-      setMercadoLibreFeedback(error.message || 'No se pudo publicar la respuesta.');
+      setMercadoLibreFeedback(error.message || 'No se pudo solicitar la aprobación.');
     } finally {
       setMercadoLibreLoading(false);
     }
   };
+
 
   const fetchTenants = async () => {
     try {
@@ -1401,7 +1405,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
-                  <p className="text-xs text-gray-400 mt-1">Conecta tu cuenta para consultar y responder preguntas de compradores.</p>
+                  <p className="text-xs text-gray-400 mt-1">Conecta tu cuenta, prepara respuestas y apruébalas desde el WhatsApp de notificaciones antes de publicarlas.</p>
                 </div>
                 <span className={`text-xs ${mercadoLibreStatus?.connected ? 'text-green-400' : 'text-gray-500'}`}>{mercadoLibreStatus?.connected ? `Conectado · ${mercadoLibreStatus.nickname || 'Cuenta vinculada'}` : 'Sin conectar'}</span>
               </div>
@@ -1418,7 +1422,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                     <div key={question.id} className="rounded-lg border border-white/10 p-3 space-y-2">
                       <p className="text-xs text-gray-300">{question.text}</p>
                       <textarea rows={2} value={mercadoLibreDrafts[String(question.id)] || ''} onChange={e => setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: e.target.value }))} placeholder="Escribe una respuesta..." className="w-full px-3 py-2 rounded-lg bg-black/20 border border-white/10 text-white text-xs" />
-                      <button onClick={() => answerMercadoLibreQuestion(Number(question.id))} disabled={mercadoLibreLoading || !(mercadoLibreDrafts[String(question.id)] || '').trim()} className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40">Publicar respuesta</button>
+                      <button onClick={() => requestMercadoLibreApproval(question)} disabled={mercadoLibreLoading || !(mercadoLibreDrafts[String(question.id)] || '').trim()} className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40">Enviar a WhatsApp para aprobar</button>
                     </div>
                   ))}
                   {mercadoLibreQuestions.length === 0 && <p className="text-xs text-gray-500">No hay preguntas cargadas. Consulta para revisar las pendientes.</p>}
