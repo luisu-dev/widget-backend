@@ -13,11 +13,6 @@ interface RegisterForm {
   plan: 'starter_web' | 'ecommerce'
 }
 
-interface CartLineItem {
-  price: string
-  quantity: number
-}
-
 function normalizeWebsite(value: string) {
   const trimmed = value.trim()
   if (!trimmed) return ''
@@ -31,8 +26,6 @@ export default function Register() {
   const [searchParams] = useSearchParams()
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [cartItems, setCartItems] = useState<CartLineItem[]>([])
-  const [selectedPriceId, setSelectedPriceId] = useState('')
   const [form, setForm] = useState<RegisterForm>({
     fullName: '',
     phone: '',
@@ -50,25 +43,6 @@ export default function Register() {
       setForm(prev => ({ ...prev, plan: planFromUrl as any }))
     }
 
-    setSelectedPriceId(searchParams.get('price') || '')
-
-    const cartFromUrl = searchParams.get('cart')
-    if (cartFromUrl) {
-      try {
-        const parsed = JSON.parse(cartFromUrl)
-        if (Array.isArray(parsed)) {
-          const safeItems = parsed
-            .map((item: any) => ({
-              price: String(item?.price || '').trim(),
-              quantity: Math.max(1, Number.parseInt(String(item?.quantity || 1), 10) || 1),
-            }))
-            .filter((item: CartLineItem) => item.price)
-          setCartItems(safeItems)
-        }
-      } catch {
-        setCartItems([])
-      }
-    }
   }, [searchParams])
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -87,9 +61,7 @@ export default function Register() {
           business_name: form.businessName,
           whatsapp_number: form.whatsappNumber,
           website: normalizeWebsite(form.website),
-          plan: cartItems.length > 0 ? 'cart' : form.plan,
-          price_id: cartItems.length > 0 ? undefined : selectedPriceId || undefined,
-          line_items: cartItems.length > 0 ? cartItems : undefined
+          plan: form.plan
         })
       })
 
@@ -281,23 +253,7 @@ export default function Register() {
                 <hr style={{ borderColor: 'var(--md-outline-variant)', marginTop: '12px' }} />
               </div>
 
-              {cartItems.length > 0 && (
-                <div
-                  className="rounded-[16px] border p-4 text-sm"
-                  style={{
-                    background: 'var(--md-surface-container-high)',
-                    borderColor: 'var(--md-outline-variant)',
-                    color: 'var(--md-on-surface)'
-                  }}
-                >
-                  <p className="font-semibold">{t('register.cart_checkout')}</p>
-                  <p className="mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>
-                    {t('register.cart_checkout_hint', { count: cartItems.reduce((sum, item) => sum + item.quantity, 0) })}
-                  </p>
-                </div>
-              )}
-
-              <div className={`grid grid-cols-1 sm:grid-cols-2 gap-3 ${cartItems.length > 0 ? 'opacity-60 pointer-events-none' : ''}`}>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 {plans.map((plan) => {
                   const selected = form.plan === plan.id
                   return (
