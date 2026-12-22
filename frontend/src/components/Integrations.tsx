@@ -93,6 +93,11 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   const [shopifyFeedback, setShopifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [shopifyProducts, setShopifyProducts] = useState<any[]>([]);
   const [shopifyProductsLoading, setShopifyProductsLoading] = useState(false);
+  const [mercadoLibreStatus, setMercadoLibreStatus] = useState<any>(null);
+  const [mercadoLibreQuestions, setMercadoLibreQuestions] = useState<any[]>([]);
+  const [mercadoLibreDrafts, setMercadoLibreDrafts] = useState<Record<string, string>>({});
+  const [mercadoLibreLoading, setMercadoLibreLoading] = useState(false);
+  const [mercadoLibreFeedback, setMercadoLibreFeedback] = useState<string | null>(null);
 
   // Tenants/brands for multi-brand integrations
   const [tenants, setTenants] = useState<any[]>([]);
@@ -119,6 +124,10 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   }, []);
 
   useEffect(() => {
+    if (canUseEcommerce) fetchMercadoLibreStatus();
+  }, [canUseEcommerce]);
+
+  useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const googleConnected = params.get('google_connected') === 'true';
     const googleError = params.get('google_error');
@@ -140,6 +149,24 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
     const nextUrl = `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`;
     window.history.replaceState({}, '', nextUrl);
   }, [onConnectionChange]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const mlConnected = params.get('mercadolibre_connected') === 'true';
+    const mlError = params.get('mercadolibre_error');
+    if (mlConnected || mlError) {
+      if (mlConnected) {
+        setMercadoLibreFeedback('Mercado Libre quedó conectado.');
+        fetchMercadoLibreStatus();
+      } else {
+        setMercadoLibreFeedback('No se pudo completar la autorización de Mercado Libre.');
+      }
+      params.delete('mercadolibre_connected');
+      params.delete('mercadolibre_error');
+      const nextQuery = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`);
+    }
+  }, []);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -175,6 +202,81 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   const handleConnectionChange = () => {
     fetchConnectedPagesCount();
     onConnectionChange();
+  };
+
+  const fetchMercadoLibreStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/status`, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.ok) setMercadoLibreStatus(await response.json());
+    } catch (error) {
+      console.error('Error fetching Mercado Libre status:', error);
+    }
+  };
+
+  const connectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/connect`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo iniciar la conexión.');
+      window.location.href = result.auth_url;
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo conectar Mercado Libre.');
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const disconnectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/disconnect`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) throw new Error('No se pudo desconectar Mercado Libre.');
+      setMercadoLibreStatus({ connected: false });
+      setMercadoLibreQuestions([]);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo desconectar Mercado Libre.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const fetchMercadoLibreQuestions = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/questions`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudieron cargar las preguntas.');
+      setMercadoLibreQuestions(result.questions || []);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudieron cargar las preguntas.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const answerMercadoLibreQuestion = async (questionId: number) => {
+    const draft = (mercadoLibreDrafts[String(questionId)] || '').trim();
+    if (!draft) return;
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/answer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ question_id: questionId, text: draft })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'Mercado Libre no aceptó la respuesta.');
+      setMercadoLibreFeedback('Respuesta publicada en Mercado Libre.');
+      setMercadoLibreDrafts(prev => ({ ...prev, [String(questionId)]: '' }));
+      fetchMercadoLibreQuestions();
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo publicar la respuesta.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
   };
 
   const fetchTenants = async () => {
@@ -1295,14 +1397,33 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
             <div className="border-t border-white/10"></div>
 
             {/* Mercado Libre */}
-            {canUseEcommerce && <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="text-sm font-medium text-white">Mercado Libre</h4>
-                <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
+            {canUseEcommerce && <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
+                  <p className="text-xs text-gray-400 mt-1">Conecta tu cuenta para consultar y responder preguntas de compradores.</p>
+                </div>
+                <span className={`text-xs ${mercadoLibreStatus?.connected ? 'text-green-400' : 'text-gray-500'}`}>{mercadoLibreStatus?.connected ? `Conectado · ${mercadoLibreStatus.nickname || 'Cuenta vinculada'}` : 'Sin conectar'}</span>
               </div>
-              <p className="text-xs text-gray-400">
-                {t('integrations.mercado_desc')}
-              </p>
+              {mercadoLibreFeedback && <p className="text-xs text-[#04d9b5]">{mercadoLibreFeedback}</p>}
+              {!mercadoLibreStatus?.connected ? (
+                <button onClick={connectMercadoLibre} disabled={mercadoLibreLoading} className="px-4 py-2 rounded-lg bg-[#04d9b5] text-black text-xs font-semibold disabled:opacity-50">{mercadoLibreLoading ? 'Conectando...' : 'Conectar Mercado Libre'}</button>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <button onClick={fetchMercadoLibreQuestions} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg bg-white/10 border border-white/15 text-white text-xs disabled:opacity-50">{mercadoLibreLoading ? 'Cargando...' : 'Consultar preguntas pendientes'}</button>
+                    <button onClick={disconnectMercadoLibre} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg border border-red-400/30 text-red-300 text-xs disabled:opacity-50">Desconectar</button>
+                  </div>
+                  {mercadoLibreQuestions.map((question: any) => (
+                    <div key={question.id} className="rounded-lg border border-white/10 p-3 space-y-2">
+                      <p className="text-xs text-gray-300">{question.text}</p>
+                      <textarea rows={2} value={mercadoLibreDrafts[String(question.id)] || ''} onChange={e => setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: e.target.value }))} placeholder="Escribe una respuesta..." className="w-full px-3 py-2 rounded-lg bg-black/20 border border-white/10 text-white text-xs" />
+                      <button onClick={() => answerMercadoLibreQuestion(Number(question.id))} disabled={mercadoLibreLoading || !(mercadoLibreDrafts[String(question.id)] || '').trim()} className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40">Publicar respuesta</button>
+                    </div>
+                  ))}
+                  {mercadoLibreQuestions.length === 0 && <p className="text-xs text-gray-500">No hay preguntas cargadas. Consulta para revisar las pendientes.</p>}
+                </div>
+              )}
             </div>}
 
             {canUseEcommerce && <div className="border-t border-white/10"></div>}
