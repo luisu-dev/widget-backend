@@ -33,6 +33,8 @@ interface Tenant {
 interface Profile {
   user: User;
   tenant: Tenant;
+  plan?: string;
+  plan_origin?: string;
 }
 
 // ─── Helpers ───────────────────────────────────────────────────────────────
@@ -753,6 +755,15 @@ function Dashboard() {
 
       {/* ── Main Content ── */}
       <main className={`max-w-7xl mx-auto ${selectedSession && activeTab === 'messages' ? 'px-0 sm:px-6 lg:px-8 py-3 sm:py-6' : 'px-3 sm:px-6 lg:px-8 py-4 sm:py-6'}`}>
+
+        <section className="rounded-[16px] p-4 sm:p-5 mb-5 flex flex-wrap items-center justify-between gap-3" style={{ background: 'var(--md-surface-container)', border: '1px solid var(--md-outline-variant)' }}>
+          <div>
+            <p className="text-[11px] uppercase tracking-[.08em] font-semibold" style={{ color: 'var(--md-on-surface-variant)' }}>Paquete activo</p>
+            <p className="text-lg font-semibold mt-1" style={{ color: 'var(--md-on-surface)' }}>{profile.plan === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</p>
+            <p className="text-xs mt-1" style={{ color: 'var(--md-on-surface-variant)' }}>{profile.plan === 'ecommerce' ? 'Shopify y Mercado Libre incluidos' : 'Catálogo interno incluido · Shopify y Mercado Libre no incluidos'}</p>
+          </div>
+          <span className="text-xs px-3 py-1.5 rounded-full" style={{ background: 'var(--md-primary-container)', color: 'var(--md-on-primary-container)' }}>Integraciones opcionales · puedes conectarlas después</span>
+        </section>
 
         {/* Global error banner */}
         {error && (
