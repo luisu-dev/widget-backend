@@ -165,7 +165,11 @@ META_SEEN_MAX = env_int("META_SEEN_MAX", 500)
 STRIPE_SECRET_KEY = os.getenv("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.getenv("STRIPE_WEBHOOK_SECRET", "")
 SITE_URL = os.getenv("SITE_URL", "https://web-zia.vercel.app")
+META_GRAPH_API_VERSION = (os.getenv("META_GRAPH_API_VERSION", "v27.0") or "v27.0").strip()
+META_WHATSAPP_GRAPH = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
 GRAPH = "https://graph.facebook.com/v20.0"
+META_WHATSAPP_CONFIG_ID = os.getenv("META_WHATSAPP_CONFIG_ID", "").strip()
+META_WHATSAPP_EMBEDDED_SIGNUP_VERSION = (os.getenv("META_WHATSAPP_EMBEDDED_SIGNUP_VERSION", "v5") or "v5").strip()
 INSTAGRAM_GRAPH = "https://graph.instagram.com"
 GOOGLE_CALENDAR_DEFAULT_ID = os.getenv("GOOGLE_CALENDAR_DEFAULT_ID", "").strip()
 GOOGLE_CALENDAR_DEFAULT_TZ = os.getenv("GOOGLE_CALENDAR_DEFAULT_TZ", "America/Mexico_City").strip() or "America/Mexico_City"
@@ -1337,6 +1341,9 @@ def _twilio_req_is_valid(request: Request, auth_token: str) -> bool:
 
 async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str) -> dict:
     t = await fetch_tenant(tenant_slug)
+    provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
+    if provider == "meta_cloud":
+        return await meta_whatsapp_send_text(t, to_e164, text)
     client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
     if not client_t:
         raise RuntimeError("Twilio no configurado para el tenant")
@@ -1676,6 +1683,26 @@ async def fetch_tenant(slug: str) -> Optional[dict]:
             {"slug": slug}
         )).first()
     return dict(row._mapping) if row else None
+
+async def resolve_tenant_by_whatsapp_phone_id(phone_number_id: str) -> str:
+    """Resolve only unambiguous Cloud API phone IDs to their tenant."""
+    if not db_engine or not phone_number_id:
+        return ""
+    async with db_engine.connect() as conn:
+        rows = (await conn.execute(
+            text("""
+                SELECT DISTINCT slug FROM tenants
+                WHERE settings->>'meta_whatsapp_phone_number_id' = :phone_number_id
+                   OR settings->>'whatsapp_cloud_phone_number_id' = :phone_number_id
+                LIMIT 2
+            """),
+            {"phone_number_id": phone_number_id}
+        )).mappings().all()
+    if len(rows) != 1:
+        if len(rows) > 1:
+            log.error("WhatsApp phone_number_id is linked to multiple tenants; refusing webhook routing")
+        return ""
+    return str(rows[0]["slug"])
 
 async def resolve_tenant_by_page_or_ig_id(page_or_ig_id: str) -> str:
     """Resuelve el tenant_slug desde una page_id o ig_user_id.
@@ -2080,7 +2107,7 @@ async def meta_whatsapp_send_text(t: dict | None, to_e164_or_digits: str, text_o
     }
     async with httpx.AsyncClient(timeout=12.0) as cx:
         resp = await cx.post(
-            f"{GRAPH}/{phone_number_id}/messages",
+            f"{META_WHATSAPP_GRAPH}/{phone_number_id}/messages",
             headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
             json=payload,
         )
@@ -2776,24 +2803,146 @@ async def meta_webhook_events(
 
         for entry in payload.get("entry", []):
             if obj == "whatsapp_business_account":
-                tenant_slug = (tenant or os.getenv("PUBLIC_WHATSAPP_TENANT", "acidia")).strip()
-                if tenant_slug and not valid_slug(tenant_slug):
-                    log.warning(f"[{rid}] tenant inválido en WhatsApp Cloud webhook: {tenant_slug}")
-                    continue
-                tenant_slug = tenant_slug or "acidia"
-                t = await fetch_tenant(tenant_slug)
-
                 for ch in entry.get("changes", []) or []:
                     value = (ch.get("value") or {}) if isinstance(ch.get("value"), dict) else {}
                     metadata = value.get("metadata") or {}
+                    field = str(ch.get("field") or "")
                     phone_number_id = str(metadata.get("phone_number_id") or "")
+                    # account_update payloads may omit phone_number_id; resolve by WABA ID.
+                    tenant_slug = await resolve_tenant_by_whatsapp_phone_id(phone_number_id) if phone_number_id else ""
+                    if not tenant_slug and field == "account_update":
+                        account_waba_id = str((value.get("waba_info") or {}).get("waba_id") or entry.get("id") or "")
+                        if db_engine and account_waba_id:
+                            async with db_engine.connect() as conn:
+                                match = (await conn.execute(
+                                    text("SELECT slug FROM tenants WHERE settings->>'meta_whatsapp_waba_id' = :waba_id LIMIT 1"),
+                                    {"waba_id": account_waba_id},
+                                )).first()
+                            tenant_slug = str(match[0]) if match else ""
+                    t = await fetch_tenant(tenant_slug) if tenant_slug else None
+                    if not tenant_slug:
+                        # Legacy per-tenant webhook URLs may include a tenant query param.
+                        # Accept that fallback only when its configured phone ID matches.
+                        fallback_slug = (tenant or os.getenv("PUBLIC_WHATSAPP_TENANT", "")).strip()
+                        if fallback_slug and valid_slug(fallback_slug):
+                            fallback_tenant = await fetch_tenant(fallback_slug)
+                            _, fallback_phone_id = meta_whatsapp_cfg_from_tenant(fallback_tenant)
+                            if fallback_phone_id == phone_number_id:
+                                tenant_slug, t = fallback_slug, fallback_tenant
+                    if not tenant_slug or not t:
+                        log.warning(f"[{rid}] WhatsApp Cloud phone_number_id sin tenant asociado: {phone_number_id}")
+                        continue
+                    if field == "account_update":
+                        account_event = str(value.get("event") or "")
+                        account_payload = {"field": field, "value": value, "waba_id": str((value.get("waba_info") or {}).get("waba_id") or "")}
+                        asyncio.create_task(store_event(
+                            tenant_slug, f"wa_cloud:{tenant_slug}:system", "whatsapp_cloud_account_update", account_payload,
+                        ))
+                        if account_event == "PARTNER_REMOVED":
+                            settings = dict((t or {}).get("settings") or {})
+                            for setting_key in (
+                                "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id",
+                                "meta_whatsapp_waba_id", "meta_whatsapp_business_id",
+                                "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
+                                "meta_whatsapp_connected_at", "meta_whatsapp_registered_at",
+                                "meta_whatsapp_token_expires_at", "meta_whatsapp_is_on_business_app",
+                                "meta_whatsapp_coexistence_sync_requests",
+                            ):
+                                settings.pop(setting_key, None)
+                            if settings.get("whatsapp_provider") == "meta_cloud":
+                                settings.pop("whatsapp_provider", None)
+                            await merge_tenant_settings(tenant_slug, settings)
+                            log.info(f"[{rid}] WhatsApp partner removed for tenant={tenant_slug}")
+                        continue
+
+                    if field == "smb_app_state_sync":
+                        for state_item in value.get("state_sync", []) or []:
+                            contact = state_item.get("contact") or {}
+                            contact_id = str(contact.get("user_id") or contact.get("phone_number") or "")
+                            action = str(state_item.get("action") or "").lower()
+                            if contact_id and db_engine:
+                                async with db_engine.begin() as conn:
+                                    if action == "remove":
+                                        await conn.execute(
+                                            text("""DELETE FROM whatsapp_contacts
+                                                    WHERE tenant_slug = :tenant AND phone_number_id = :phone_id AND user_id = :user_id"""),
+                                            {"tenant": tenant_slug, "phone_id": phone_number_id, "user_id": contact_id},
+                                        )
+                                    else:
+                                        await conn.execute(
+                                            text("""INSERT INTO whatsapp_contacts
+                                                    (tenant_slug, phone_number_id, user_id, phone_number, full_name, first_name, username, payload, updated_at)
+                                                    VALUES (:tenant, :phone_id, :user_id, :phone, :full_name, :first_name, :username, CAST(:payload AS JSONB), NOW())
+                                                    ON CONFLICT (tenant_slug, phone_number_id, user_id) DO UPDATE SET
+                                                        phone_number = EXCLUDED.phone_number,
+                                                        full_name = EXCLUDED.full_name,
+                                                        first_name = EXCLUDED.first_name,
+                                                        username = EXCLUDED.username,
+                                                        payload = EXCLUDED.payload,
+                                                        updated_at = NOW()"""),
+                                            {
+                                                "tenant": tenant_slug,
+                                                "phone_id": phone_number_id,
+                                                "user_id": contact_id,
+                                                "phone": contact.get("phone_number"),
+                                                "full_name": contact.get("full_name"),
+                                                "first_name": contact.get("first_name"),
+                                                "username": contact.get("username"),
+                                                "payload": json.dumps(contact),
+                                            },
+                                        )
+                            asyncio.create_task(store_event(
+                                tenant_slug,
+                                f"wa_cloud:{tenant_slug}:contact:{contact_id or 'unknown'}",
+                                "whatsapp_cloud_contact_sync",
+                                {"phone_number_id": phone_number_id, "action": action, "contact": contact, "metadata": state_item.get("metadata") or {}},
+                            ))
+                        continue
+
+                    if field == "history":
+                        asyncio.create_task(store_event(
+                            tenant_slug, f"wa_cloud:{tenant_slug}:system", "whatsapp_cloud_history_sync",
+                            {"phone_number_id": phone_number_id, "history": value.get("history") or [], "errors": value.get("errors") or []},
+                        ))
+                        business_number = str((t or {}).get("settings", {}).get("meta_whatsapp_display_phone_number") or "")
+                        for history_chunk in value.get("history", []) or []:
+                            for thread in history_chunk.get("threads", []) or []:
+                                context = thread.get("context") or {}
+                                participant = str(thread.get("id") or context.get("wa_id") or context.get("user_id") or "")
+                                if not participant:
+                                    continue
+                                sid = ensure_session(f"wa_cloud:{tenant_slug}:{participant}")
+                                for history_msg in thread.get("messages", []) or []:
+                                    mid = str(history_msg.get("id") or "")
+                                    if meta_message_seen(mid):
+                                        continue
+                                    sender = str(history_msg.get("from") or history_msg.get("from_user_id") or "")
+                                    sender_digits = re.sub(r"\\D", "", sender)
+                                    business_digits = re.sub(r"\\D", "", business_number)
+                                    outbound = not sender or (business_digits and sender_digits == business_digits)
+                                    msg_type = str(history_msg.get("type") or "")
+                                    body_txt = ""
+                                    if msg_type == "text":
+                                        body_txt = str(((history_msg.get("text") or {}).get("body")) or "").strip()
+                                    elif msg_type:
+                                        body_txt = f"[{msg_type}]"
+                                    if not body_txt:
+                                        continue
+                                    role = "assistant" if outbound else "user"
+                                    add_message(sid, role, body_txt)
+                                    asyncio.create_task(log_message(
+                                        tenant_slug, sid, "whatsapp_cloud", "out" if outbound else "in", body_txt,
+                                        author="business_app" if outbound else participant,
+                                        payload={"message_id": mid, "phone_number_id": phone_number_id, "source": "history_sync", "timestamp": history_msg.get("timestamp")},
+                                    ))
+                        continue
 
                     for msg in value.get("messages", []) or []:
                         mid = str(msg.get("id") or "")
                         if meta_message_seen(mid):
                             continue
 
-                        from_raw = str(msg.get("from") or "")
+                        from_raw = str(msg.get("from") or msg.get("from_user_id") or "")
                         msg_type = str(msg.get("type") or "")
                         body_txt = ""
                         if msg_type == "text":
@@ -2849,6 +2998,33 @@ async def meta_webhook_events(
                             await meta_whatsapp_send_text(t, from_raw, answer)
                         except Exception as e:
                             log.error(f"[{rid}] WhatsApp Cloud send error tenant={tenant_slug} to={from_raw}: {e}")
+
+                    for echo in value.get("message_echoes", []) or []:
+                        mid = str(echo.get("id") or "")
+                        if meta_message_seen(mid):
+                            continue
+
+                        to_raw = str(echo.get("to") or echo.get("to_user_id") or "")
+                        echo_type = str(echo.get("type") or "")
+                        body_txt = ""
+                        if echo_type == "text":
+                            body_txt = str(((echo.get("text") or {}).get("body")) or "").strip()
+                        elif echo_type:
+                            body_txt = f"[{echo_type}]"
+                        if not to_raw or not body_txt:
+                            continue
+
+                        sid = ensure_session(f"wa_cloud:{tenant_slug}:{to_raw}")
+                        add_message(sid, "assistant", body_txt)
+                        asyncio.create_task(store_event(
+                            tenant_slug, sid, "whatsapp_cloud_out",
+                            {"to": to_raw, "text": body_txt, "phone_number_id": phone_number_id, "source": "business_app"},
+                        ))
+                        asyncio.create_task(log_message(
+                            tenant_slug, sid, "whatsapp_cloud", "out", body_txt,
+                            author="business_app",
+                            payload={"message_id": mid, "phone_number_id": phone_number_id, "source": "business_app"},
+                        ))
 
                 continue
 
@@ -6475,9 +6651,12 @@ async def admin_run_migrations():
         raise HTTPException(503, "Database not configured")
 
     MIGRATIONS = [
+        "migrations/008_ensure_runtime_schema.sql",
         "migrations/002_add_fb_user_id.sql",
         "migrations/003_add_page_settings.sql",
         "migrations/004_add_page_id_to_messages.sql",
+        "migrations/007_add_integrations_to_tenants.sql",
+        "migrations/009_whatsapp_coexistence_contacts.sql",
     ]
 
     results = []
@@ -7108,6 +7287,244 @@ async def whatsapp_request_activation(body: dict, current = Depends(require_user
         raise HTTPException(500, "Error al enviar solicitud")
 
     return {"success": True, "message": "Solicitud enviada correctamente"}
+
+#----------WhatsApp Cloud API / Embedded Signup --------------
+@app.get("/v1/admin/whatsapp/cloud/config")
+async def whatsapp_cloud_config(current = Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = tenant.get("settings") or {}
+    connected = bool(settings.get("meta_whatsapp_access_token") and settings.get("meta_whatsapp_phone_number_id"))
+    return {
+        "app_id": os.getenv("META_APP_ID", "").strip(),
+        "config_id": META_WHATSAPP_CONFIG_ID,
+        "graph_version": META_GRAPH_API_VERSION,
+        "signup_version": META_WHATSAPP_EMBEDDED_SIGNUP_VERSION,
+        "ready": bool(os.getenv("META_APP_ID", "").strip() and os.getenv("META_APP_SECRET", "").strip() and os.getenv("META_VERIFY_TOKEN", "").strip() and META_WHATSAPP_CONFIG_ID),
+        "webhook_url": f"{os.getenv('BACKEND_URL', '').rstrip('/')}/v1/meta/webhook" if os.getenv("BACKEND_URL", "").strip() else "",
+        "connected": connected,
+        "provider": settings.get("whatsapp_provider") if connected else None,
+        "phone_number_id": settings.get("meta_whatsapp_phone_number_id") if connected else None,
+        "display_phone_number": settings.get("meta_whatsapp_display_phone_number") if connected else None,
+        "waba_id": settings.get("meta_whatsapp_waba_id") if connected else None,
+        "registered": bool(settings.get("meta_whatsapp_registered_at")) if connected else False,
+        "is_on_business_app": bool(settings.get("meta_whatsapp_is_on_business_app")) if connected else False,
+        "token_expires_at": settings.get("meta_whatsapp_token_expires_at") if connected else None,
+    }
+
+
+@app.post("/v1/admin/whatsapp/cloud/complete")
+async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
+    code = str(body.get("code") or "").strip()
+    phone_number_id = str(body.get("phone_number_id") or "").strip()
+    business_id = str(body.get("business_id") or "").strip()
+    is_on_biz_app = body.get("is_on_biz_app") is True
+    raw_account_ids = body.get("messaging_account_ids") or []
+    if not isinstance(raw_account_ids, list):
+        raise HTTPException(400, "Los IDs de las cuentas de WhatsApp no son válidos.")
+    legacy_waba_id = str(body.get("waba_id") or "").strip()
+    if legacy_waba_id:
+        raw_account_ids = [*raw_account_ids, legacy_waba_id]
+    waba_ids = list(dict.fromkeys(str(value).strip() for value in raw_account_ids if str(value).strip()))
+    if not code or not phone_number_id.isdigit() or not waba_ids or len(waba_ids) > 10 or any(not value.isdigit() for value in waba_ids):
+        raise HTTPException(400, "Faltan el código de autorización o los IDs válidos de WhatsApp.")
+    app_id = os.getenv("META_APP_ID", "").strip()
+    app_secret = os.getenv("META_APP_SECRET", "").strip()
+    if not app_id or not app_secret or not META_WHATSAPP_CONFIG_ID:
+        raise HTTPException(503, "Falta configurar META_APP_ID, META_APP_SECRET o META_WHATSAPP_CONFIG_ID en el backend.")
+    if not db_engine:
+        raise HTTPException(503, "Database not configured")
+
+    graph_base = f"https://graph.facebook.com/{META_GRAPH_API_VERSION}"
+    async with httpx.AsyncClient(timeout=20.0) as cx:
+        token_resp = await cx.get(
+            f"{graph_base}/oauth/access_token",
+            params={"client_id": app_id, "client_secret": app_secret, "code": code},
+        )
+        if token_resp.status_code >= 400:
+            log.warning("WhatsApp Embedded Signup token exchange failed: HTTP %s", token_resp.status_code)
+            raise HTTPException(400, "Meta no pudo validar el código de autorización. Intenta conectar nuevamente.")
+        token_data = token_resp.json()
+        access_token = str(token_data.get("access_token") or "")
+        expires_in = token_data.get("expires_in")
+        token_expires_at = None
+        if expires_in:
+            try:
+                token_expires_at = (datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))).isoformat()
+            except (TypeError, ValueError):
+                token_expires_at = None
+        if not access_token:
+            raise HTTPException(400, "Meta no devolvió un token de acceso.")
+
+        phone = None
+        waba_id = ""
+        for candidate_id in waba_ids:
+            phones_resp = await cx.get(
+                f"{graph_base}/{candidate_id}/phone_numbers",
+                params={"fields": "id,display_phone_number,verified_name"},
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if phones_resp.status_code >= 400:
+                log.warning("WhatsApp account phone lookup failed: HTTP %s", phones_resp.status_code)
+                continue
+            phone_items = phones_resp.json().get("data") or []
+            candidate_phone = next((item for item in phone_items if str(item.get("id")) == phone_number_id), None)
+            if candidate_phone:
+                phone = candidate_phone
+                waba_id = candidate_id
+                break
+        if not phone:
+            raise HTTPException(403, "El número seleccionado no pertenece a ninguna cuenta de WhatsApp autorizada.")
+
+        # Verify coexistence from Meta's phone-number state, not only the browser event.
+        is_on_biz_app = bool(is_on_biz_app)
+        phone_state_resp = await cx.get(
+            f"{graph_base}/{phone_number_id}",
+            params={"fields": "is_on_biz_app,platform_type"},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if phone_state_resp.status_code < 400:
+            phone_state = phone_state_resp.json()
+            is_on_biz_app = bool(phone_state.get("is_on_biz_app")) and str(phone_state.get("platform_type") or "").upper() == "CLOUD_API"
+
+        tenant_slug = current["tenant_slug"]
+        async with db_engine.connect() as conn:
+            existing = (await conn.execute(
+                text("""
+                    SELECT slug FROM tenants
+                    WHERE slug <> :tenant_slug
+                      AND (
+                        settings->>'meta_whatsapp_phone_number_id' = :phone_number_id
+                        OR settings->>'whatsapp_cloud_phone_number_id' = :phone_number_id
+                      )
+                    LIMIT 1
+                """),
+                {"tenant_slug": tenant_slug, "phone_number_id": phone_number_id}
+            )).first()
+        if existing:
+            raise HTTPException(409, "Este número de WhatsApp ya está conectado a otro tenant.")
+
+        subscribe_resp = await cx.post(
+            f"{graph_base}/{waba_id}/subscribed_apps",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if subscribe_resp.status_code >= 400:
+            log.warning("WhatsApp WABA app subscription failed: HTTP %s", subscribe_resp.status_code)
+            raise HTTPException(502, "Meta no confirmó la suscripción de webhooks. Reintenta la conexión.")
+
+    tenant_slug = current["tenant_slug"]
+    tenant = await fetch_tenant(tenant_slug)
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    settings.update({
+        "meta_whatsapp_access_token": access_token,
+        "meta_whatsapp_phone_number_id": phone_number_id,
+        "meta_whatsapp_waba_id": waba_id,
+        "meta_whatsapp_business_id": business_id,
+        "meta_whatsapp_display_phone_number": str(phone.get("display_phone_number") or ""),
+        "meta_whatsapp_verified_name": str(phone.get("verified_name") or ""),
+        "meta_whatsapp_connected_at": datetime.now(timezone.utc).isoformat(),
+        "meta_whatsapp_token_expires_at": token_expires_at,
+        "meta_whatsapp_is_on_business_app": is_on_biz_app,
+    })
+    if is_on_biz_app:
+        # Coexistence numbers are already registered in WhatsApp Business App;
+        # Meta requires skipping the Cloud API phone registration step.
+        settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
+        settings["whatsapp_provider"] = "meta_cloud"
+    await merge_tenant_settings(tenant_slug, settings)
+    sync_requests = {}
+    if is_on_biz_app:
+        # Meta permits each coexistence sync request once; persist results to avoid duplicate calls.
+        sync_requests = dict(settings.get("meta_whatsapp_coexistence_sync_requests") or {})
+        if not sync_requests:
+            async with httpx.AsyncClient(timeout=20.0) as cx:
+                for sync_type in ("smb_app_state_sync", "history"):
+                    try:
+                        sync_resp = await cx.post(
+                            f"{graph_base}/{phone_number_id}/smb_app_data",
+                            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                            json={"messaging_product": "whatsapp", "sync_type": sync_type},
+                        )
+                        sync_data = sync_resp.json()
+                        if sync_resp.status_code >= 400:
+                            sync_requests[sync_type] = {"error": str((sync_data.get("error") or {}).get("message") or "Meta rechazó la sincronización")}
+                            log.warning("WhatsApp coexistence %s sync request failed: HTTP %s", sync_type, sync_resp.status_code)
+                        else:
+                            sync_requests[sync_type] = {"request_id": str(sync_data.get("request_id") or "")}
+                    except Exception as exc:
+                        sync_requests[sync_type] = {"error": str(exc)[:300]}
+                        log.warning("WhatsApp coexistence %s sync request failed: %s", sync_type, exc)
+            settings["meta_whatsapp_coexistence_sync_requests"] = sync_requests
+            await merge_tenant_settings(tenant_slug, settings)
+    return {
+        "ok": True,
+        "connected": True,
+        "phone_number_id": phone_number_id,
+        "display_phone_number": phone.get("display_phone_number"),
+        "waba_id": waba_id,
+        "registered": is_on_biz_app,
+        "is_on_business_app": is_on_biz_app,
+        "coexistence_sync_requests": sync_requests,
+        "message": (
+            "WhatsApp Business App conectado junto con Cloud API."
+            if is_on_biz_app else
+            "WhatsApp Cloud API conectado. Falta registrar el número con tu PIN de 6 dígitos."
+        )
+    }
+
+
+@app.post("/v1/admin/whatsapp/cloud/register")
+async def whatsapp_cloud_register(body: dict, current = Depends(require_user)):
+    pin = str(body.get("pin") or "").strip()
+    if not re.fullmatch(r"\d{6}", pin):
+        raise HTTPException(400, "El PIN de registro debe contener exactamente 6 dígitos.")
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    access_token = str(settings.get("meta_whatsapp_access_token") or "")
+    phone_number_id = str(settings.get("meta_whatsapp_phone_number_id") or "")
+    if not access_token or not phone_number_id:
+        raise HTTPException(409, "Primero conecta una cuenta mediante Embedded Signup.")
+    if settings.get("meta_whatsapp_is_on_business_app"):
+        raise HTTPException(409, "Este número ya está registrado en WhatsApp Business App; no requiere registro adicional.")
+    async with httpx.AsyncClient(timeout=20.0) as cx:
+        response = await cx.post(
+            f"https://graph.facebook.com/{META_GRAPH_API_VERSION}/{phone_number_id}/register",
+            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+            json={"messaging_product": "whatsapp", "pin": pin},
+        )
+    if response.status_code >= 400:
+        log.warning("WhatsApp phone registration failed: HTTP %s", response.status_code)
+        raise HTTPException(400, "Meta no pudo registrar el número. Verifica el PIN y el estado del número en WhatsApp Manager.")
+    settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
+    settings["whatsapp_provider"] = "meta_cloud"
+    await merge_tenant_settings(current["tenant_slug"], settings)
+    return {"ok": True, "registered": True, "message": "Número registrado correctamente en WhatsApp Cloud API."}
+
+
+@app.delete("/v1/admin/whatsapp/cloud")
+async def whatsapp_cloud_disconnect(current = Depends(require_user)):
+    tenant = await fetch_tenant(current["tenant_slug"])
+    if not tenant:
+        raise HTTPException(404, "Tenant no encontrado")
+    settings = dict(tenant.get("settings") or {})
+    for key in (
+        "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
+        "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
+        "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
+        "meta_whatsapp_is_on_business_app", "meta_whatsapp_coexistence_sync_requests",
+        "whatsapp_cloud_access_token", "whatsapp_cloud_phone_number_id",
+    ):
+        settings.pop(key, None)
+    if settings.get("whatsapp_provider") == "meta_cloud":
+        settings.pop("whatsapp_provider", None)
+    await merge_tenant_settings(current["tenant_slug"], settings)
+    return {"ok": True, "connected": False}
+
 
 #----------Integración Twilio WhatsApp --------------
 @app.post("/v1/admin/twilio/configure")
