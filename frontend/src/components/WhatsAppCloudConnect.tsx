@@ -271,7 +271,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
         <div className="space-y-3">
           {!config?.ready && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-              Para habilitar el botón faltan variables en Render: META_APP_ID, META_APP_SECRET y META_WHATSAPP_CONFIG_ID.
+              Para habilitar el botón faltan variables en Render: META_APP_ID, META_APP_SECRET, META_VERIFY_TOKEN y META_WHATSAPP_CONFIG_ID.
             </div>
           )}
           <button onClick={startSignup} disabled={!config?.ready || connecting} className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#25D366] px-4 py-2.5 text-sm font-semibold text-black transition hover:bg-[#20bd5a] disabled:cursor-not-allowed disabled:opacity-50">
