@@ -27,7 +27,7 @@ interface CloudConfig {
 }
 
 interface SignupInfo {
-  waba_id: string;
+  messaging_account_ids: string[];
   phone_number_id: string;
   business_id?: string;
 }
@@ -102,12 +102,18 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
       if (payload?.type !== 'WA_EMBEDDED_SIGNUP') return;
       if (payload.event === 'FINISH' || payload.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING') {
         const data = payload.data || {};
-        if (!data.waba_id || !data.phone_number_id) {
+        const rawAccountIds = Array.isArray(data.messaging_account_ids)
+          ? data.messaging_account_ids
+          : data.waba_id ? [data.waba_id] : [];
+        const messagingAccountIds = Array.from(new Set(
+          rawAccountIds.map((id: unknown) => String(id).trim()).filter((id: string) => /^\\d+$/.test(id))
+        ));
+        if (!messagingAccountIds.length || !data.phone_number_id) {
           setFeedback({ type: 'error', text: 'Meta terminó el flujo, pero no devolvió los IDs de la cuenta y del número.' });
           return;
         }
         signupInfoRef.current = {
-          waba_id: String(data.waba_id),
+          messaging_account_ids: messagingAccountIds,
           phone_number_id: String(data.phone_number_id),
           business_id: data.business_id ? String(data.business_id) : undefined
         };
