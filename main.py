@@ -2801,10 +2801,19 @@ async def meta_webhook_events(
                 for ch in entry.get("changes", []) or []:
                     value = (ch.get("value") or {}) if isinstance(ch.get("value"), dict) else {}
                     metadata = value.get("metadata") or {}
+                    field = str(ch.get("field") or "")
                     phone_number_id = str(metadata.get("phone_number_id") or "")
-                    # Resolve tenant by phone_number_id so a shared webhook cannot
-                    # route one customer's WhatsApp messages into another tenant.
-                    tenant_slug = await resolve_tenant_by_whatsapp_phone_id(phone_number_id)
+                    # account_update payloads may omit phone_number_id; resolve by WABA ID.
+                    tenant_slug = await resolve_tenant_by_whatsapp_phone_id(phone_number_id) if phone_number_id else ""
+                    if not tenant_slug and field == "account_update":
+                        account_waba_id = str((value.get("waba_info") or {}).get("waba_id") or entry.get("id") or "")
+                        if db_engine and account_waba_id:
+                            async with db_engine.connect() as conn:
+                                match = (await conn.execute(
+                                    text("SELECT slug FROM tenants WHERE settings->>'meta_whatsapp_waba_id' = :waba_id LIMIT 1"),
+                                    {"waba_id": account_waba_id},
+                                )).first()
+                            tenant_slug = str(match[0]) if match else ""
                     t = await fetch_tenant(tenant_slug) if tenant_slug else None
                     if not tenant_slug:
                         # Legacy per-tenant webhook URLs may include a tenant query param.
