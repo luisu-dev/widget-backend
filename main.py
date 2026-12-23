@@ -7314,6 +7314,7 @@ async def whatsapp_cloud_disconnect(current = Depends(require_user)):
         "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
         "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
         "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
+        "whatsapp_cloud_access_token", "whatsapp_cloud_phone_number_id",
     ):
         settings.pop(key, None)
     if settings.get("whatsapp_provider") == "meta_cloud":
