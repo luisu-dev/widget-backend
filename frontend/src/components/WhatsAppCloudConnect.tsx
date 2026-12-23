@@ -106,7 +106,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
           ? data.messaging_account_ids
           : data.waba_id ? [data.waba_id] : [];
         const messagingAccountIds = Array.from(new Set(
-          rawAccountIds.map((id: unknown) => String(id).trim()).filter((id: string) => /^\\d+$/.test(id))
+          rawAccountIds.map((id: unknown) => String(id).trim()).filter((id: string) => /^\d+$/.test(id))
         ));
         if (!messagingAccountIds.length || !data.phone_number_id) {
           setFeedback({ type: 'error', text: 'Meta terminó el flujo, pero no devolvió los IDs de la cuenta y del número.' });
