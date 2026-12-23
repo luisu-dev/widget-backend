@@ -1685,15 +1685,24 @@ async def fetch_tenant(slug: str) -> Optional[dict]:
     return dict(row._mapping) if row else None
 
 async def resolve_tenant_by_whatsapp_phone_id(phone_number_id: str) -> str:
-    """Resolve a Cloud API webhook to the tenant that owns its phone number."""
+    """Resolve only unambiguous Cloud API phone IDs to their tenant."""
     if not db_engine or not phone_number_id:
         return ""
     async with db_engine.connect() as conn:
-        row = (await conn.execute(
-            text("SELECT slug FROM tenants WHERE COALESCE(settings->>'meta_whatsapp_phone_number_id', settings->>'whatsapp_cloud_phone_number_id') = :phone_number_id LIMIT 1"),
+        rows = (await conn.execute(
+            text("""
+                SELECT DISTINCT slug FROM tenants
+                WHERE settings->>'meta_whatsapp_phone_number_id' = :phone_number_id
+                   OR settings->>'whatsapp_cloud_phone_number_id' = :phone_number_id
+                LIMIT 2
+            """),
             {"phone_number_id": phone_number_id}
-        )).first()
-    return str(row.slug) if row else ""
+        )).mappings().all()
+    if len(rows) != 1:
+        if len(rows) > 1:
+            log.error("WhatsApp phone_number_id is linked to multiple tenants; refusing webhook routing")
+        return ""
+    return str(rows[0]["slug"])
 
 async def resolve_tenant_by_page_or_ig_id(page_or_ig_id: str) -> str:
     """Resuelve el tenant_slug desde una page_id o ig_user_id.
@@ -7156,10 +7165,16 @@ async def whatsapp_cloud_config(current = Depends(require_user)):
 @app.post("/v1/admin/whatsapp/cloud/complete")
 async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
     code = str(body.get("code") or "").strip()
-    waba_id = str(body.get("waba_id") or "").strip()
     phone_number_id = str(body.get("phone_number_id") or "").strip()
     business_id = str(body.get("business_id") or "").strip()
-    if not code or not waba_id.isdigit() or not phone_number_id.isdigit():
+    raw_account_ids = body.get("messaging_account_ids") or []
+    if not isinstance(raw_account_ids, list):
+        raise HTTPException(400, "Los IDs de las cuentas de WhatsApp no son válidos.")
+    legacy_waba_id = str(body.get("waba_id") or "").strip()
+    if legacy_waba_id:
+        raw_account_ids = [*raw_account_ids, legacy_waba_id]
+    waba_ids = list(dict.fromkeys(str(value).strip() for value in raw_account_ids if str(value).strip()))
+    if not code or not phone_number_id.isdigit() or not waba_ids or len(waba_ids) > 10 or any(not value.isdigit() for value in waba_ids):
         raise HTTPException(400, "Faltan el código de autorización o los IDs válidos de WhatsApp.")
     app_id = os.getenv("META_APP_ID", "").strip()
     app_secret = os.getenv("META_APP_SECRET", "").strip()
@@ -7189,18 +7204,42 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         if not access_token:
             raise HTTPException(400, "Meta no devolvió un token de acceso.")
 
-        phones_resp = await cx.get(
-            f"{graph_base}/{waba_id}/phone_numbers",
-            params={"fields": "id,display_phone_number,verified_name"},
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        if phones_resp.status_code >= 400:
-            log.warning("WhatsApp WABA phone lookup failed: HTTP %s", phones_resp.status_code)
-            raise HTTPException(400, "No se pudo verificar el número dentro de la cuenta de WhatsApp seleccionada.")
-        phone_items = phones_resp.json().get("data") or []
-        phone = next((item for item in phone_items if str(item.get("id")) == phone_number_id), None)
+        phone = None
+        waba_id = ""
+        for candidate_id in waba_ids:
+            phones_resp = await cx.get(
+                f"{graph_base}/{candidate_id}/phone_numbers",
+                params={"fields": "id,display_phone_number,verified_name"},
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if phones_resp.status_code >= 400:
+                log.warning("WhatsApp account phone lookup failed: HTTP %s", phones_resp.status_code)
+                continue
+            phone_items = phones_resp.json().get("data") or []
+            candidate_phone = next((item for item in phone_items if str(item.get("id")) == phone_number_id), None)
+            if candidate_phone:
+                phone = candidate_phone
+                waba_id = candidate_id
+                break
         if not phone:
-            raise HTTPException(403, "El número seleccionado no pertenece a la cuenta de WhatsApp autorizada.")
+            raise HTTPException(403, "El número seleccionado no pertenece a ninguna cuenta de WhatsApp autorizada.")
+
+        tenant_slug = current["tenant_slug"]
+        async with db_engine.connect() as conn:
+            existing = (await conn.execute(
+                text("""
+                    SELECT slug FROM tenants
+                    WHERE slug <> :tenant_slug
+                      AND (
+                        settings->>'meta_whatsapp_phone_number_id' = :phone_number_id
+                        OR settings->>'whatsapp_cloud_phone_number_id' = :phone_number_id
+                      )
+                    LIMIT 1
+                """),
+                {"tenant_slug": tenant_slug, "phone_number_id": phone_number_id}
+            )).first()
+        if existing:
+            raise HTTPException(409, "Este número de WhatsApp ya está conectado a otro tenant.")
 
         subscribe_resp = await cx.post(
             f"{graph_base}/{waba_id}/subscribed_apps",
