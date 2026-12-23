@@ -6615,6 +6615,7 @@ async def admin_run_migrations():
         "migrations/003_add_page_settings.sql",
         "migrations/004_add_page_id_to_messages.sql",
         "migrations/007_add_integrations_to_tenants.sql",
+        "migrations/009_whatsapp_coexistence_contacts.sql",
     ]
 
     results = []
