@@ -105,7 +105,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
         const rawAccountIds = Array.isArray(data.messaging_account_ids)
           ? data.messaging_account_ids
           : data.waba_id ? [data.waba_id] : [];
-        const messagingAccountIds = Array.from(new Set(
+        const messagingAccountIds: string[] = Array.from(new Set<string>(
           rawAccountIds.map((id: unknown) => String(id).trim()).filter((id: string) => /^\d+$/.test(id))
         ));
         if (!messagingAccountIds.length || !data.phone_number_id) {
