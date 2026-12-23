@@ -7240,7 +7240,7 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         for candidate_id in waba_ids:
             phones_resp = await cx.get(
                 f"{graph_base}/{candidate_id}/phone_numbers",
-                params={"fields": "id,display_phone_number,verified_name,is_on_biz_app"},
+                params={"fields": "id,display_phone_number,verified_name"},
                 headers={"Authorization": f"Bearer {access_token}"},
             )
             if phones_resp.status_code >= 400:
