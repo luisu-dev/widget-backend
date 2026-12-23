@@ -7335,6 +7335,17 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         if not phone:
             raise HTTPException(403, "El número seleccionado no pertenece a ninguna cuenta de WhatsApp autorizada.")
 
+        # Verify coexistence from Meta's phone-number state, not only the browser event.
+        is_on_biz_app = bool(is_on_biz_app)
+        phone_state_resp = await cx.get(
+            f"{graph_base}/{phone_number_id}",
+            params={"fields": "is_on_biz_app,platform_type"},
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        if phone_state_resp.status_code < 400:
+            phone_state = phone_state_resp.json()
+            is_on_biz_app = bool(phone_state.get("is_on_biz_app")) and str(phone_state.get("platform_type") or "").upper() == "CLOUD_API"
+
         tenant_slug = current["tenant_slug"]
         async with db_engine.connect() as conn:
             existing = (await conn.execute(
@@ -7382,6 +7393,30 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
         settings["whatsapp_provider"] = "meta_cloud"
     await merge_tenant_settings(tenant_slug, settings)
+    sync_requests = {}
+    if is_on_biz_app:
+        # Meta permits each coexistence sync request once; persist results to avoid duplicate calls.
+        sync_requests = dict(settings.get("meta_whatsapp_coexistence_sync_requests") or {})
+        if not sync_requests:
+            async with httpx.AsyncClient(timeout=20.0) as cx:
+                for sync_type in ("smb_app_state_sync", "history"):
+                    try:
+                        sync_resp = await cx.post(
+                            f"{graph_base}/{phone_number_id}/smb_app_data",
+                            headers={"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"},
+                            json={"messaging_product": "whatsapp", "sync_type": sync_type},
+                        )
+                        sync_data = sync_resp.json()
+                        if sync_resp.status_code >= 400:
+                            sync_requests[sync_type] = {"error": str((sync_data.get("error") or {}).get("message") or "Meta rechazó la sincronización")}
+                            log.warning("WhatsApp coexistence %s sync request failed: HTTP %s", sync_type, sync_resp.status_code)
+                        else:
+                            sync_requests[sync_type] = {"request_id": str(sync_data.get("request_id") or "")}
+                    except Exception as exc:
+                        sync_requests[sync_type] = {"error": str(exc)[:300]}
+                        log.warning("WhatsApp coexistence %s sync request failed: %s", sync_type, exc)
+            settings["meta_whatsapp_coexistence_sync_requests"] = sync_requests
+            await merge_tenant_settings(tenant_slug, settings)
     return {
         "ok": True,
         "connected": True,
@@ -7390,6 +7425,7 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         "waba_id": waba_id,
         "registered": is_on_biz_app,
         "is_on_business_app": is_on_biz_app,
+        "coexistence_sync_requests": sync_requests,
         "message": (
             "WhatsApp Business App conectado junto con Cloud API."
             if is_on_biz_app else
@@ -7438,6 +7474,7 @@ async def whatsapp_cloud_disconnect(current = Depends(require_user)):
         "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
         "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
         "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
+        "meta_whatsapp_is_on_business_app", "meta_whatsapp_coexistence_sync_requests",
         "whatsapp_cloud_access_token", "whatsapp_cloud_phone_number_id",
     ):
         settings.pop(key, None)
