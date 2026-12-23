@@ -2626,12 +2626,17 @@ def generate_answer(messages: list[dict]) -> str:
 
 @app.post("/v1/chat", response_model=ChatOut)
 async def chat(input: ChatIn, request: Request, tenant: str = Query(default="")):
+    if tenant and not valid_slug(tenant):
+        raise HTTPException(400, "Invalid tenant")
+    t = await fetch_tenant(tenant)
+    if tenant and not t:
+        raise HTTPException(404, "Tenant no encontrado")
+
     key = f"{tenant or 'public'}:{get_client_ip(request)}"
     if is_rate_limited(key):
         raise HTTPException(status_code=429, detail="Too many requests")
     sid = ensure_session(input.sessionId)
     add_message(sid, "user", input.message)
-    t = await fetch_tenant(tenant)
     asyncio.create_task(store_event(tenant or "public", sid, "msg_in", {"text": (input.message or "")[:MAX_TEXT_LENGTH]}))
     asyncio.create_task(log_message(tenant or "public", sid, "web", "in", input.message or "", author="user"))
     if t and not tenant_bot_enabled(t):
@@ -3485,6 +3490,10 @@ async def meta_send_text_with_refresh(tenant_slug: str, recipient_id: str, text:
 async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(default="")):
     if tenant and not valid_slug(tenant):
         raise HTTPException(400, "Invalid tenant")
+    t = await fetch_tenant(tenant)
+    if tenant and not t:
+        raise HTTPException(404, "Tenant no encontrado")
+
     key = f"{tenant or 'public'}:{get_client_ip(request)}"
     if is_rate_limited(key):
         raise HTTPException(status_code=429, detail="Too many requests")
@@ -3493,8 +3502,6 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
     add_message(sid, "user", input.message)
     asyncio.create_task(store_event(tenant or "public", sid, "msg_in", {"text": (input.message or "")[:MAX_TEXT_LENGTH]}))
     asyncio.create_task(log_message(tenant or "public", sid, "web", "in", input.message or "", author="user"))
-
-    t = await fetch_tenant(tenant)
     catalog_items = await fetch_catalog_for_tenant(t)
     catalog_summary = summarize_catalog_for_prompt(catalog_items)
     system_prompt = build_system_for_tenant(t)
