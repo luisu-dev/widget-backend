@@ -6503,9 +6503,11 @@ async def admin_run_migrations():
         raise HTTPException(503, "Database not configured")
 
     MIGRATIONS = [
+        "migrations/008_ensure_runtime_schema.sql",
         "migrations/002_add_fb_user_id.sql",
         "migrations/003_add_page_settings.sql",
         "migrations/004_add_page_id_to_messages.sql",
+        "migrations/007_add_integrations_to_tenants.sql",
     ]
 
     results = []
