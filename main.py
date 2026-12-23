@@ -2903,7 +2903,7 @@ async def meta_webhook_events(
                         if meta_message_seen(mid):
                             continue
 
-                        from_raw = str(msg.get("from") or "")
+                        from_raw = str(msg.get("from") or msg.get("from_user_id") or "")
                         msg_type = str(msg.get("type") or "")
                         body_txt = ""
                         if msg_type == "text":
@@ -2965,7 +2965,7 @@ async def meta_webhook_events(
                         if meta_message_seen(mid):
                             continue
 
-                        to_raw = str(echo.get("to") or "")
+                        to_raw = str(echo.get("to") or echo.get("to_user_id") or "")
                         echo_type = str(echo.get("type") or "")
                         body_txt = ""
                         if echo_type == "text":
