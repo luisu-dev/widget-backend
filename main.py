@@ -2854,11 +2854,43 @@ async def meta_webhook_events(
                         for state_item in value.get("state_sync", []) or []:
                             contact = state_item.get("contact") or {}
                             contact_id = str(contact.get("user_id") or contact.get("phone_number") or "")
+                            action = str(state_item.get("action") or "").lower()
+                            if contact_id and db_engine:
+                                async with db_engine.begin() as conn:
+                                    if action == "remove":
+                                        await conn.execute(
+                                            text("""DELETE FROM whatsapp_contacts
+                                                    WHERE tenant_slug = :tenant AND phone_number_id = :phone_id AND user_id = :user_id"""),
+                                            {"tenant": tenant_slug, "phone_id": phone_number_id, "user_id": contact_id},
+                                        )
+                                    else:
+                                        await conn.execute(
+                                            text("""INSERT INTO whatsapp_contacts
+                                                    (tenant_slug, phone_number_id, user_id, phone_number, full_name, first_name, username, payload, updated_at)
+                                                    VALUES (:tenant, :phone_id, :user_id, :phone, :full_name, :first_name, :username, CAST(:payload AS JSONB), NOW())
+                                                    ON CONFLICT (tenant_slug, phone_number_id, user_id) DO UPDATE SET
+                                                        phone_number = EXCLUDED.phone_number,
+                                                        full_name = EXCLUDED.full_name,
+                                                        first_name = EXCLUDED.first_name,
+                                                        username = EXCLUDED.username,
+                                                        payload = EXCLUDED.payload,
+                                                        updated_at = NOW()"""),
+                                            {
+                                                "tenant": tenant_slug,
+                                                "phone_id": phone_number_id,
+                                                "user_id": contact_id,
+                                                "phone": contact.get("phone_number"),
+                                                "full_name": contact.get("full_name"),
+                                                "first_name": contact.get("first_name"),
+                                                "username": contact.get("username"),
+                                                "payload": json.dumps(contact),
+                                            },
+                                        )
                             asyncio.create_task(store_event(
                                 tenant_slug,
                                 f"wa_cloud:{tenant_slug}:contact:{contact_id or 'unknown'}",
                                 "whatsapp_cloud_contact_sync",
-                                {"phone_number_id": phone_number_id, "action": state_item.get("action"), "contact": contact, "metadata": state_item.get("metadata") or {}},
+                                {"phone_number_id": phone_number_id, "action": action, "contact": contact, "metadata": state_item.get("metadata") or {}},
                             ))
                         continue
 
@@ -2880,7 +2912,9 @@ async def meta_webhook_events(
                                     if meta_message_seen(mid):
                                         continue
                                     sender = str(history_msg.get("from") or history_msg.get("from_user_id") or "")
-                                    outbound = not sender or sender in {phone_number_id, business_number}
+                                    sender_digits = re.sub(r"\\D", "", sender)
+                                    business_digits = re.sub(r"\\D", "", business_number)
+                                    outbound = not sender or (business_digits and sender_digits == business_digits)
                                     msg_type = str(history_msg.get("type") or "")
                                     body_txt = ""
                                     if msg_type == "text":
