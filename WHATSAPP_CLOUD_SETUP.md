@@ -20,24 +20,24 @@ También configura `BACKEND_URL` con la URL pública HTTPS del backend. No agreg
 En la app de AcidIA:
 
 1. Confirma que el caso de uso WhatsApp está agregado y que el negocio/app cumplen el proceso de Tech Provider.
-2. En **Facebook Login for Business → Configurations**, crea una configuración de **WhatsApp Embedded Signup** compatible con la versión de Embedded Signup seleccionada.
+2. En **Facebook Login for Business → Configurations**, crea una configuración de **WhatsApp Embedded Signup** compatible con la versión seleccionada.
 3. Copia el Configuration ID a `META_WHATSAPP_CONFIG_ID`.
 4. Autoriza el dominio HTTPS del dashboard en los dominios permitidos de Facebook Login for Business.
-5. Revisa que la configuración solicite los permisos de WhatsApp necesarios: `whatsapp_business_management` y `whatsapp_business_messaging`. El onboarding también puede requerir `business_management`.
+5. Revisa que la configuración solicite `whatsapp_business_management` y `whatsapp_business_messaging`. El onboarding también puede requerir `business_management`.
 6. En **Webhooks**, configura el objeto `whatsapp_business_account`, callback `https://TU_BACKEND/v1/meta/webhook` y el mismo `META_VERIFY_TOKEN`.
-7. Suscribe el campo `messages`. El backend valida la firma usando `META_APP_SECRET`.
+7. Suscribe `messages`. Para coexistencia con WhatsApp Business App, suscribe también `smb_message_echoes`, `account_update`, `history` y `smb_app_state_sync`. AcidIA guarda los ecos de mensajes enviados desde la app; la sincronización del historial previo todavía no está implementada.
 
-Los permisos en Advanced Access/App Review y la verificación de Tech Provider son aprobaciones de Meta; el código no puede concederlas.
+Los permisos en Advanced Access/App Review y la verificación de Tech Provider son aprobaciones de Meta; el código no puede concederlas. Meta debe habilitar a la app como Tech Provider para que Embedded Signup acepte números existentes de WhatsApp Business App.
 
 ## 3. Conectar desde AcidIA
 
 1. Despliega backend y frontend desde esta rama después de revisar y aprobar el PR.
 2. Inicia sesión en el dashboard de AcidIA y abre **Integraciones → WhatsApp**.
-3. Pulsa **Conectar WhatsApp con Meta** y completa Embedded Signup.
-4. Al volver, el backend intercambia el código en servidor, verifica que el número pertenezca al WABA recibido y suscribe la app a los webhooks.
-5. Introduce un PIN de seis dígitos para el registro del número cuando el panel lo solicite. Guarda el PIN de forma segura.
+3. Pulsa **Conectar WhatsApp con Meta** y completa Embedded Signup. Si el cliente ya usa WhatsApp Business App, elige ese negocio y número en el flujo de coexistencia; no debe borrar ni migrar su app.
+4. Al volver, el backend intercambia el código en servidor, verifica que el número pertenezca a una cuenta autorizada y suscribe la app a los webhooks.
+5. Para un número nuevo, el panel solicita un PIN de seis dígitos para registrarlo. Para un número identificado por Meta como WhatsApp Business App, se omite ese paso.
 
-El backend conserva Twilio mientras el número de Cloud API siga pendiente de registro. Solo después de que Meta confirme el registro con el PIN, el tenant cambia a Meta Cloud API para los mensajes salientes. Los demás tenants continúan usando su proveedor configurado.
+Cuando Meta confirma coexistencia, el tenant cambia a Meta Cloud API y los mensajes nuevos enviados desde WhatsApp Business App aparecen en el dashboard. Los demás tenants continúan usando su proveedor configurado.
 
 ## 4. Validación antes de producción
 
