@@ -2827,6 +2827,77 @@ async def meta_webhook_events(
                     if not tenant_slug or not t:
                         log.warning(f"[{rid}] WhatsApp Cloud phone_number_id sin tenant asociado: {phone_number_id}")
                         continue
+                    if field == "account_update":
+                        account_event = str(value.get("event") or "")
+                        account_payload = {"field": field, "value": value, "waba_id": str((value.get("waba_info") or {}).get("waba_id") or "")}
+                        asyncio.create_task(store_event(
+                            tenant_slug, f"wa_cloud:{tenant_slug}:system", "whatsapp_cloud_account_update", account_payload,
+                        ))
+                        if account_event == "PARTNER_REMOVED":
+                            settings = dict((t or {}).get("settings") or {})
+                            for setting_key in (
+                                "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id",
+                                "meta_whatsapp_waba_id", "meta_whatsapp_business_id",
+                                "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
+                                "meta_whatsapp_connected_at", "meta_whatsapp_registered_at",
+                                "meta_whatsapp_token_expires_at", "meta_whatsapp_is_on_business_app",
+                                "meta_whatsapp_coexistence_sync_requests",
+                            ):
+                                settings.pop(setting_key, None)
+                            if settings.get("whatsapp_provider") == "meta_cloud":
+                                settings.pop("whatsapp_provider", None)
+                            await merge_tenant_settings(tenant_slug, settings)
+                            log.info(f"[{rid}] WhatsApp partner removed for tenant={tenant_slug}")
+                        continue
+
+                    if field == "smb_app_state_sync":
+                        for state_item in value.get("state_sync", []) or []:
+                            contact = state_item.get("contact") or {}
+                            contact_id = str(contact.get("user_id") or contact.get("phone_number") or "")
+                            asyncio.create_task(store_event(
+                                tenant_slug,
+                                f"wa_cloud:{tenant_slug}:contact:{contact_id or 'unknown'}",
+                                "whatsapp_cloud_contact_sync",
+                                {"phone_number_id": phone_number_id, "action": state_item.get("action"), "contact": contact, "metadata": state_item.get("metadata") or {}},
+                            ))
+                        continue
+
+                    if field == "history":
+                        asyncio.create_task(store_event(
+                            tenant_slug, f"wa_cloud:{tenant_slug}:system", "whatsapp_cloud_history_sync",
+                            {"phone_number_id": phone_number_id, "history": value.get("history") or [], "errors": value.get("errors") or []},
+                        ))
+                        business_number = str((t or {}).get("settings", {}).get("meta_whatsapp_display_phone_number") or "")
+                        for history_chunk in value.get("history", []) or []:
+                            for thread in history_chunk.get("threads", []) or []:
+                                context = thread.get("context") or {}
+                                participant = str(thread.get("id") or context.get("wa_id") or context.get("user_id") or "")
+                                if not participant:
+                                    continue
+                                sid = ensure_session(f"wa_cloud:{tenant_slug}:{participant}")
+                                for history_msg in thread.get("messages", []) or []:
+                                    mid = str(history_msg.get("id") or "")
+                                    if meta_message_seen(mid):
+                                        continue
+                                    sender = str(history_msg.get("from") or history_msg.get("from_user_id") or "")
+                                    outbound = not sender or sender in {phone_number_id, business_number}
+                                    msg_type = str(history_msg.get("type") or "")
+                                    body_txt = ""
+                                    if msg_type == "text":
+                                        body_txt = str(((history_msg.get("text") or {}).get("body")) or "").strip()
+                                    elif msg_type:
+                                        body_txt = f"[{msg_type}]"
+                                    if not body_txt:
+                                        continue
+                                    role = "assistant" if outbound else "user"
+                                    add_message(sid, role, body_txt)
+                                    asyncio.create_task(log_message(
+                                        tenant_slug, sid, "whatsapp_cloud", "out" if outbound else "in", body_txt,
+                                        author="business_app" if outbound else participant,
+                                        payload={"message_id": mid, "phone_number_id": phone_number_id, "source": "history_sync", "timestamp": history_msg.get("timestamp")},
+                                    ))
+                        continue
+
                     for msg in value.get("messages", []) or []:
                         mid = str(msg.get("id") or "")
                         if meta_message_seen(mid):
