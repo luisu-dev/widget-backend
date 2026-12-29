@@ -58,10 +58,11 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
       });
       const data = await response.json();
       if (!response.ok) {
-        if (response.status === 404) {
+        const detail = typeof data.detail === 'string' ? data.detail : '';
+        if (response.status === 404 && detail === 'Not Found') {
           throw new Error('El backend conectado al Preview no tiene el endpoint de WhatsApp Cloud API. Revisa VITE_API_BASE/VITE_API_URL y actualiza el backend de staging.');
         }
-        throw new Error(data.detail || 'No se pudo consultar la conexión de WhatsApp.');
+        throw new Error(detail || 'No se pudo consultar la conexión de WhatsApp.');
       }
       setConfig(data);
       setConfigLoadError('');
