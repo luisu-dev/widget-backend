@@ -668,10 +668,6 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
     setActiveSection(activeSection === section ? null : section);
   };
 
-  const toggleSection = (section: string) => {
-    setActiveSection(activeSection === section ? null : section);
-  };
-
   return (
     <div className="space-y-6">
       <div>
