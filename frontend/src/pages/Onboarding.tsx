@@ -30,6 +30,8 @@ export default function Onboarding() {
   const [step, setStep] = useState(0)
   const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
+  const [useContactForNotifications, setUseContactForNotifications] = useState(false)
+  const [useContactForWhatsapp, setUseContactForWhatsapp] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -40,10 +42,12 @@ export default function Onboarding() {
       .then(async response => {
         const profile = await response.json()
         if (!response.ok) throw new Error('No se pudo cargar tu cuenta.')
-        if (profile.onboarding_complete) { navigate('/dashboard', { replace: true }); return }
+        if (profile.onboarding_complete || profile.is_acidia_admin || profile.user?.role === 'admin') { navigate('/dashboard', { replace: true }); return }
         const saved = profile.onboarding || {}
         setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : 'starter_web')
         setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
+        setUseContactForNotifications(Boolean(saved.contact_phone && saved.notification_phone === saved.contact_phone))
+        setUseContactForWhatsapp(Boolean(saved.contact_phone && saved.whatsapp_business_phone === saved.contact_phone))
         setStep(Number(profile.onboarding_step || 0))
       })
       .catch(err => setError(err.message || 'Ocurrió un error.'))
@@ -60,7 +64,13 @@ export default function Onboarding() {
         body: JSON.stringify({ ...data, step: nextStep, completed })
       })
       const result = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(result?.detail || 'No se pudo guardar tu configuración.')
+      if (!response.ok) {
+        const detail = typeof result?.detail === 'string' ? result.detail : ''
+        if (response.status === 404 && detail === 'Not Found') {
+          throw new Error('El backend de staging no reconoce /auth/onboarding. Actualiza el backend de staging a la rama del Preview y vuelve a intentarlo.')
+        }
+        throw new Error(detail || 'No se pudo guardar tu configuración.')
+      }
       if (completed) navigate('/dashboard', { replace: true })
       else setStep(nextStep)
     } catch (err: any) {
@@ -70,7 +80,28 @@ export default function Onboarding() {
     }
   }
 
-  const update = (key: keyof OnboardingData, value: string) => setData(prev => ({ ...prev, [key]: value }))
+  const update = (key: keyof OnboardingData, value: string) => {
+    setError('')
+    setData(prev => ({
+      ...prev,
+      [key]: value,
+      ...(key === 'contact_phone' && useContactForNotifications ? { notification_phone: value } : {}),
+      ...(key === 'contact_phone' && useContactForWhatsapp ? { whatsapp_business_phone: value } : {}),
+    }))
+  }
+
+  const toggleContactNumber = (kind: 'notifications' | 'whatsapp') => {
+    setError('')
+    if (kind === 'notifications') {
+      const next = !useContactForNotifications
+      setUseContactForNotifications(next)
+      setData(prev => ({ ...prev, notification_phone: next ? prev.contact_phone : '' }))
+      return
+    }
+    const next = !useContactForWhatsapp
+    setUseContactForWhatsapp(next)
+    setData(prev => ({ ...prev, whatsapp_business_phone: next ? prev.contact_phone : '' }))
+  }
 
   if (loading) return <main className="min-h-screen flex items-center justify-center" style={{ background: 'var(--md-background)', color: 'var(--md-on-surface)' }}>Preparando tu espacio...</main>
 
@@ -100,10 +131,16 @@ export default function Onboarding() {
             <div className="md-field"><label>Tono del asistente</label><select value={data.assistant_tone} onChange={e => update('assistant_tone', e.target.value)}><option>Cálido y profesional</option><option>Formal y directo</option><option>Amigable y cercano</option><option>Técnico y especializado</option></select></div>
             <div className="md-field"><label>Correo de contacto</label><input type="email" value={data.contact_email} onChange={e => update('contact_email', e.target.value)} placeholder="contacto@empresa.com" /></div>
             <div className="md-field"><label>Teléfono de contacto</label><input type="tel" value={data.contact_phone} onChange={e => update('contact_phone', e.target.value)} placeholder="+52..." /></div>
-            <div className="md-field"><label>Número para notificaciones</label><input type="tel" value={data.notification_phone} onChange={e => update('notification_phone', e.target.value)} placeholder="Puede ser el mismo de contacto" /></div>
-            <button type="button" onClick={() => update('notification_phone', data.contact_phone)} className="text-xs underline text-left" style={{ color: 'var(--md-primary)' }}>Usar el mismo número de contacto para notificaciones</button>
-            <div className="md-field"><label>Número de WhatsApp Business (si es distinto)</label><input type="tel" value={data.whatsapp_business_phone} onChange={e => update('whatsapp_business_phone', e.target.value)} placeholder="+52..." /></div>
-            <button type="button" onClick={() => update('whatsapp_business_phone', data.contact_phone)} className="text-xs underline text-left" style={{ color: 'var(--md-primary)' }}>Usar el mismo número de contacto para WhatsApp Business</button>
+            <div className="md-field"><label htmlFor="notification-phone">Número para notificaciones</label><input id="notification-phone" type="tel" value={data.notification_phone} onChange={e => update('notification_phone', e.target.value)} disabled={useContactForNotifications} placeholder={useContactForNotifications ? 'Se usará el teléfono de contacto' : '+52...'} /></div>
+            <button type="button" role="switch" aria-checked={useContactForNotifications} onClick={() => toggleContactNumber('notifications')} className="flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left" style={{ borderColor: 'var(--md-outline-variant)', color: 'var(--md-on-surface)' }}>
+              <span><span className="block text-sm font-medium">Usar el teléfono de contacto para notificaciones</span><span className="mt-1 block text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>El número se actualizará junto con el teléfono de contacto.</span></span>
+              <span className="ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition-colors" style={{ background: useContactForNotifications ? 'var(--md-primary)' : 'var(--md-outline-variant)' }}><span className={'h-4 w-4 rounded-full bg-white transition-transform ' + (useContactForNotifications ? 'translate-x-5' : 'translate-x-0')} /></span>
+            </button>
+            <div className="md-field"><label htmlFor="whatsapp-business-phone">Número de WhatsApp Business</label><input id="whatsapp-business-phone" type="tel" value={data.whatsapp_business_phone} onChange={e => update('whatsapp_business_phone', e.target.value)} disabled={useContactForWhatsapp} placeholder={useContactForWhatsapp ? 'Se usará el teléfono de contacto' : '+52...'} /></div>
+            <button type="button" role="switch" aria-checked={useContactForWhatsapp} onClick={() => toggleContactNumber('whatsapp')} className="flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left" style={{ borderColor: 'var(--md-outline-variant)', color: 'var(--md-on-surface)' }}>
+              <span><span className="block text-sm font-medium">Usar el teléfono de contacto para WhatsApp Business</span><span className="mt-1 block text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>El número se actualizará junto con el teléfono de contacto.</span></span>
+              <span className="ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition-colors" style={{ background: useContactForWhatsapp ? 'var(--md-primary)' : 'var(--md-outline-variant)' }}><span className={'h-4 w-4 rounded-full bg-white transition-transform ' + (useContactForWhatsapp ? 'translate-x-5' : 'translate-x-0')} /></span>
+            </button>
           </>}
 
           {step === 1 && <div className="space-y-3">

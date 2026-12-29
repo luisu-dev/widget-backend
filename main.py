@@ -4365,7 +4365,9 @@ async def auth_reset_password(body: ResetPasswordIn):
 @app.get("/auth/me")
 async def auth_me(current = Depends(require_user)):
     tenant = await fetch_tenant(current["tenant_slug"])
+    acidia_admin = is_acidia_admin(current)
     return {
+        "is_acidia_admin": acidia_admin,
         "user": {
             "id": current["id"],
             "email": current["email"],
@@ -4375,7 +4377,7 @@ async def auth_me(current = Depends(require_user)):
         "tenant": sanitize_public_data(tenant),
         "plan": (tenant or {}).get("settings", {}).get("plan_key", "starter_web"),
         "plan_origin": (tenant or {}).get("settings", {}).get("signup_source"),
-        "onboarding_complete": (tenant or {}).get("settings", {}).get("onboarding_complete", True),
+        "onboarding_complete": acidia_admin or (tenant or {}).get("settings", {}).get("onboarding_complete", True),
         "onboarding_step": (tenant or {}).get("settings", {}).get("onboarding_step", 0),
         "onboarding": (tenant or {}).get("settings", {}).get("onboarding", {}),
     }
