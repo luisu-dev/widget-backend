@@ -80,12 +80,12 @@
         },
         {
           "title": "Detalles",
-          "body": "Compatible con plantillas proactivas (según políticas de Meta/Twilio/BSP)."
+          "body": "Compatible con plantillas proactivas de Meta, según sus políticas."
         },
         {
           "title": "Qué incluye",
           "items": [
-            "Conexión al número del cliente (Meta Cloud API o Twilio)",
+            "Conexión directa al número del cliente mediante Meta Cloud API",
             "Pruebas de intención y validación de flujos equivalentes al chat web"
           ]
         },
@@ -101,7 +101,7 @@
           "items": [
             "Cuenta WhatsApp Business API aprobada",
             "Plantillas preaprobadas por el cliente (si se usarán mensajes proactivos)",
-            "Costos del proveedor (Meta/Twilio/BSP) a cargo del cliente"
+            "Cargos de mensajería de Meta, si aplican, a cargo del cliente"
           ]
         }
       ]

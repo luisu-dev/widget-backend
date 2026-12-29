@@ -1,56 +1,50 @@
-# WhatsApp Cloud API — configuración de AcidIA
+# WhatsApp Cloud API — conexión directa con Meta
 
-Esta integración agrega Embedded Signup al dashboard. No reemplaza Twilio automáticamente: el tenant cambia a Meta Cloud API cuando termina la vinculación y se registra el número con su PIN.
+AcidIA conecta cada negocio con Meta WhatsApp Business Platform mediante Embedded Signup. El negocio autoriza su WABA y número existente desde Integraciones; todos los mensajes entrantes y salientes del tenant pasan directamente por Cloud API.
 
-## 1. Variables en el backend (Render)
+## Variables del backend
 
-Configura estas variables en el servicio de FastAPI:
+Configura en staging y producción:
 
-- `META_APP_ID`: App ID de la aplicación de Meta existente.
-- `META_APP_SECRET`: App Secret de esa misma aplicación. **Solo backend; nunca en Vercel ni en el navegador.**
-- `META_VERIFY_TOKEN`: el token privado que ya se usa para verificar el webhook de Meta.
-- `META_WHATSAPP_CONFIG_ID`: Configuration ID de WhatsApp Embedded Signup.
-- `META_GRAPH_API_VERSION`: `v27.0` por defecto; ajusta al Graph API version disponible para tu app.
-- `META_WHATSAPP_EMBEDDED_SIGNUP_VERSION`: `v5` por defecto.
+- `META_APP_ID`, `META_APP_SECRET` y `META_VERIFY_TOKEN` para la app y los webhooks de Meta.
+- `META_WHATSAPP_CONFIG_ID` con el Configuration ID de Facebook Login for Business.
+- `META_GRAPH_API_VERSION` y `META_WHATSAPP_EMBEDDED_SIGNUP_VERSION` compatibles con esa configuración.
+- `BACKEND_URL` con el origen HTTPS público del backend. En staging se acepta `STAGING_BACKEND_URL`.
 
-También configura `BACKEND_URL` con la URL pública HTTPS del backend. No agregues secretos a variables `VITE_*`.
+No configures credenciales de proveedores externos de WhatsApp.
 
-## 2. Configuración de Meta
+## Configuración en Meta
 
-En la app de AcidIA:
+1. En Facebook Login for Business, crea una configuración de WhatsApp Embedded Signup y guarda su Configuration ID en `META_WHATSAPP_CONFIG_ID`.
+2. Autoriza el dominio HTTPS del dashboard y selecciona los permisos de WhatsApp que usa el flujo.
+3. En Webhooks configura `https://TU_BACKEND/v1/meta/webhook`, usa el mismo `META_VERIFY_TOKEN` y suscribe el objeto `whatsapp_business_account` al campo `messages`.
+4. Confirma el modo de conexión de números existentes que se ofrecerá a los clientes, incluido WhatsApp Business App coexistence si está habilitado para esta configuración.
 
-1. Confirma que el caso de uso WhatsApp está agregado y que el negocio/app cumplen el proceso de Tech Provider.
-2. En **Facebook Login for Business → Configurations**, crea una configuración de **WhatsApp Embedded Signup** compatible con la versión de Embedded Signup seleccionada.
-3. Copia el Configuration ID a `META_WHATSAPP_CONFIG_ID`.
-4. Autoriza el dominio HTTPS del dashboard en los dominios permitidos de Facebook Login for Business.
-5. Revisa que la configuración solicite los permisos de WhatsApp necesarios: `whatsapp_business_management` y `whatsapp_business_messaging`. El onboarding también puede requerir `business_management`.
-6. En **Webhooks**, configura el objeto `whatsapp_business_account`, callback `https://TU_BACKEND/v1/meta/webhook` y el mismo `META_VERIFY_TOKEN`.
-7. Suscribe el campo `messages`. El backend valida la firma usando `META_APP_SECRET`.
+## Recorrido del cliente
 
-Los permisos en Advanced Access/App Review y la verificación de Tech Provider son aprobaciones de Meta; el código no puede concederlas.
+1. Abre Dashboard → Integraciones → WhatsApp y elige **Conectar WhatsApp con Meta**.
+2. Completa Embedded Signup con el negocio Meta propietario del número.
+3. AcidIA intercambia el código en el backend, valida que el `phone_number_id` pertenezca a la cuenta autorizada y suscribe la app. El callback acepta `waba_id` y el formato v5 `messaging_account_ids`.
+4. Para un número que viene de WhatsApp Business App, se conserva coexistence y se omite el registro normal. Para los demás números, el cliente registra con su PIN cuando Meta lo solicita.
+5. Envía un mensaje al número conectado y confirma que aparece en el dashboard y recibe la respuesta del bot.
 
-## 3. Conectar desde AcidIA
+Las respuestas manuales, los links de checkout y las notificaciones de Shopify utilizan el número Cloud API conectado al tenant. El webhook compartido asigna cada evento al tenant por `phone_number_id`.
 
-1. Despliega backend y frontend desde esta rama después de revisar y aprobar el PR.
-2. Inicia sesión en el dashboard de AcidIA y abre **Integraciones → WhatsApp**.
-3. Pulsa **Conectar WhatsApp con Meta** y completa Embedded Signup.
-4. Al volver, el backend intercambia el código en servidor, verifica que el número pertenezca al WABA recibido y suscribe la app a los webhooks.
-5. Introduce un PIN de seis dígitos para el registro del número cuando el panel lo solicite. Guarda el PIN de forma segura.
+Por ahora solo se envían mensajes de servicio dentro de las 24 horas desde el último mensaje entrante del cliente. No se usan plantillas ni se inicia una conversación fuera de esa ventana. Por eso, checkout y Shopify solo podrán enviar WhatsApp al cliente (o al teléfono del negocio) si ese destinatario ya escribió al número conectado dentro de las últimas 24 horas; si no, el backend bloquea el envío.
 
-El backend conserva Twilio mientras el número de Cloud API siga pendiente de registro. Solo después de que Meta confirme el registro con el PIN, el tenant cambia a Meta Cloud API para los mensajes salientes. Los demás tenants continúan usando su proveedor configurado.
+## Preparación para App Review
 
-## 4. Validación antes de producción
+- Solicita Advanced Access solo para los permisos que utiliza la configuración y describe el uso concreto de cada uno.
+- Prepara un tenant accesible para el revisor y un negocio/número de prueba con el que pueda recorrer Embedded Signup.
+- Graba el recorrido desde el login en AcidIA hasta la autorización del WABA, el número conectado, un mensaje entrante y la respuesta saliente.
+- Añade pasos de prueba reproducibles y credenciales de acceso de AcidIA en App Verification Details. No incluyas secretos de Meta en el video o las instrucciones.
+- Verifica que la política de privacidad, el aviso de datos y el flujo de eliminación describan el uso de Meta WhatsApp Business Platform.
 
-- Verifica que el webhook GET de Meta se valide correctamente.
-- Envía un mensaje de prueba al número y confirma que aparece en el dashboard.
-- Responde desde el bot y confirma el envío por Cloud API.
-- Comprueba que el webhook de un número solo se asocia al tenant cuyo `meta_whatsapp_phone_number_id` coincide.
-- Confirma el estado y expiración del token generado por la configuración de Embedded Signup. Si Meta entrega tokens con expiración, planifica su renovación antes de producción.
-- No elimines la configuración de Twilio hasta completar pruebas y decidir la migración.
+## Validación en staging
 
-## Notas importantes
-
-- Los tokens de acceso se guardan en `tenants.settings` y se excluyen de las respuestas públicas mediante la sanitización de settings existente. El almacenamiento actual no cifra los secretos en reposo; antes de operar como SaaS con clientes externos conviene incorporar cifrado de credenciales con una clave gestionada fuera de la base de datos.
-- La acción de registro usa el PIN de verificación en dos pasos que se envía a Meta; AcidIA no lo almacena.
-- La desconexión desde el panel elimina las credenciales locales de AcidIA. Para retirar la suscripción de webhooks o revocar permisos, hazlo también desde Meta Business/WhatsApp Manager.
-- Esta rama no se ha desplegado y no se debe considerar validada en producción hasta ejecutar pruebas de integración reales.
+- `GET /v1/admin/whatsapp/cloud/config` reporta `ready: true` y la URL del webhook.
+- El webhook `GET /v1/meta/webhook` completa el challenge de Meta y los `POST` con firma válida son aceptados.
+- Embedded Signup devuelve `waba_id` y `phone_number_id`; el backend verifica la relación antes de guardar.
+- El WABA queda suscrito y los eventos del número se enrutan al tenant correspondiente.
+- Se registra el número, se recibe un mensaje y se confirma una respuesta saliente con Cloud API.
+- En Integraciones se ve el número, el estado de registro y la acción de desconectar.

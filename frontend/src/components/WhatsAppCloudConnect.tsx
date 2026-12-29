@@ -17,6 +17,7 @@ interface CloudConfig {
   graph_version: string;
   signup_version: string;
   ready: boolean;
+  missing_configuration?: string[];
   connected: boolean;
   phone_number_id?: string | null;
   display_phone_number?: string | null;
@@ -30,6 +31,7 @@ interface SignupInfo {
   waba_id: string;
   phone_number_id: string;
   business_id?: string;
+  business_app_onboarding?: boolean;
 }
 
 interface Props {
@@ -102,14 +104,18 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
       if (payload?.type !== 'WA_EMBEDDED_SIGNUP') return;
       if (payload.event === 'FINISH' || payload.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING') {
         const data = payload.data || {};
-        if (!data.waba_id || !data.phone_number_id) {
+        const sharedAccountIds = Array.isArray(data.messaging_account_ids) ? data.messaging_account_ids : [];
+        const wabaId = data.waba_id || sharedAccountIds[0];
+        const isBusinessAppOnboarding = payload.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' || data.is_on_biz_app === true || data.is_on_biz_app === 'true';
+        if (!wabaId || !data.phone_number_id) {
           setFeedback({ type: 'error', text: 'Meta terminó el flujo, pero no devolvió los IDs de la cuenta y del número.' });
           return;
         }
         signupInfoRef.current = {
-          waba_id: String(data.waba_id),
+          waba_id: String(wabaId),
           phone_number_id: String(data.phone_number_id),
-          business_id: data.business_id ? String(data.business_id) : undefined
+          business_id: data.business_id ? String(data.business_id) : undefined,
+          business_app_onboarding: isBusinessAppOnboarding
         };
         void saveSignup();
       } else if (payload.event === 'CANCEL') {
@@ -232,7 +238,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h4 className="font-semibold text-white">WhatsApp Business Platform · Cloud API</h4>
-          <p className="mt-1 text-xs text-gray-400">Conecta el número de AcidIA directamente con Meta, sin intermediario.</p>
+          <p className="mt-1 text-xs text-gray-400">Conecta el número de tu negocio directamente con Meta WhatsApp Business Platform.</p>
         </div>
         <span className={'rounded-full px-2.5 py-1 text-xs ' + (config?.connected ? 'bg-green-500/15 text-green-300' : 'bg-white/10 text-gray-300')}>
           {config?.connected ? 'Conectado' : 'Sin conectar'}
@@ -265,7 +271,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
         <div className="space-y-3">
           {!config?.ready && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
-              Para habilitar el botón faltan variables en Render: META_APP_ID, META_APP_SECRET y META_WHATSAPP_CONFIG_ID.
+              Para habilitar la conexión, configura en el backend: {(config?.missing_configuration || ['META_APP_ID', 'META_APP_SECRET', 'META_VERIFY_TOKEN', 'META_WHATSAPP_CONFIG_ID', 'BACKEND_URL o STAGING_BACKEND_URL']).join(', ')}.
             </div>
           )}
           <button onClick={startSignup} disabled={!config?.ready || connecting} className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#25D366] px-4 py-2.5 text-sm font-semibold text-black transition hover:bg-[#20bd5a] disabled:cursor-not-allowed disabled:opacity-50">

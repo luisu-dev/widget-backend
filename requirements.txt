@@ -7,7 +7,6 @@ email-validator==2.3.*
 sqlalchemy==2.0.*
 asyncpg==0.29.*
 openai==1.46.*
-twilio==9.2.*
 starlette==0.38.*
 markupsafe==2.1.5
 stripe==6.*

@@ -107,7 +107,7 @@
             "$500 MXN/mes (+IVA) — 200 mensajes incluidos",
             "Add-on de mensajes adicionales: +$500 MXN/mes por 500 mensajes extra",
             "Con el add-on extra, el total sube a 700 mensajes al mes",
-            "Renta del número de WhatsApp: $6.25 USD/mes a cargo del cliente (cobrado por Twilio/Meta, no incluido en este plan)"
+            "Los cargos de mensajería de Meta, si aplican, se facturan directamente al cliente"
           ]
         },
         {
@@ -138,7 +138,7 @@
         {
           "title": "Costos adicionales del cliente",
           "items": [
-            "Renta de número Twilio: ~$6.25 USD/mes (facturado directamente por Twilio)",
+            "Las tarifas de mensajería de WhatsApp, si aplican, se facturan directamente por Meta",
             "Mensajes fuera del plan: add-on de $500 MXN/mes por 500 mensajes adicionales",
             "Plantillas proactivas preaprobadas por Meta (si aplica)"
           ]
@@ -147,7 +147,7 @@
           "title": "Requisitos",
           "items": [
             "Número de WhatsApp disponible para activar o conectar",
-            "Renta del número en Twilio cuando se use un número administrado por Twilio",
+            "Cuenta de WhatsApp Business elegible para conectar mediante Meta Embedded Signup",
             "Catálogo, tienda o proveedor de pagos configurado si se desean links de compra"
           ]
         }

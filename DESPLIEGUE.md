@@ -116,9 +116,11 @@ STRIPE_SECRET_KEY=sk_live_...
 STRIPE_WEBHOOK_SECRET=whsec_...
 SITE_URL=https://tu-proyecto.vercel.app
 
-# Twilio (si usas)
-TWILIO_ACCOUNT_SID=ACxxxx
-TWILIO_AUTH_TOKEN=xxxx
+# WhatsApp Business Platform — Meta Embedded Signup
+META_WHATSAPP_CONFIG_ID=tu-configuration-id
+META_GRAPH_API_VERSION=v27.0
+META_WHATSAPP_EMBEDDED_SIGNUP_VERSION=v5
+BACKEND_URL=https://tu-backend.onrender.com
 
 # General
 PORT=10000

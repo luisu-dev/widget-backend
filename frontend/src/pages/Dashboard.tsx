@@ -1103,7 +1103,7 @@ function Dashboard() {
                   const channelLabel = replyIsComment
                     ? (platform === 'ig' ? 'Instagram comment' : 'Facebook comment')
                     : platform === 'wa'
-                    ? 'WhatsApp (Twilio)'
+                    ? 'WhatsApp (Meta Cloud API)'
                     : platform === 'ig'
                       ? 'Instagram DM'
                       : platform === 'fb'

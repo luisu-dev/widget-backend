@@ -14,9 +14,6 @@ from sqlalchemy import text
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse, quote_plus, quote
 from zoneinfo import ZoneInfo
 import csv, io
-from twilio.rest import Client as TwilioClient
-from twilio.twiml.messaging_response import MessagingResponse
-from twilio.request_validator import RequestValidator
 import httpx
 import jwt
 import hmac, hashlib
@@ -142,11 +139,6 @@ PASSWORD_RESET_TOKEN_TTL_MINUTES = env_int("PASSWORD_RESET_TOKEN_TTL", 60)
 ACIDIA_ADMIN_EMAILS = {e.strip().lower() for e in os.getenv("ACIDIA_ADMIN_EMAILS", "").split(",") if e.strip()}
 FRONTEND_BASE_URL = (os.getenv("FRONTEND_URL", "http://localhost:5173") or "http://localhost:5173").strip().rstrip("/")
 
-TWILIO_ACCOUNT_SID = os.getenv("TWILIO_ACCOUNT_SID", "")
-TWILIO_AUTH_TOKEN  = os.getenv("TWILIO_AUTH_TOKEN", "")
-TWILIO_WHATSAPP_FROM = os.getenv("TWILIO_WHATSAPP_FROM", "")
-TWILIO_SMS_FROM       = os.getenv("TWILIO_SMS_FROM", "")
-TWILIO_VALIDATE_SIGNATURE = as_bool(os.getenv("TWILIO_VALIDATE_SIGNATURE"), True)
 
 # Resend (Email Service)
 SHOPIFY_CLIENT_ID     = os.getenv("SHOPIFY_CLIENT_ID", "").strip()
@@ -1331,9 +1323,6 @@ async def on_startup():
     if STRIPE_SECRET_KEY and not STRIPE_WEBHOOK_SECRET:
         log.warning("⚠️  STRIPE_SECRET_KEY configurado pero falta STRIPE_WEBHOOK_SECRET")
 
-    if (TWILIO_ACCOUNT_SID or TWILIO_AUTH_TOKEN) and not (TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN):
-        log.warning("⚠️  Credenciales de Twilio incompletas")
-
     log.info("✅ Validación de secretos completada")
 
     # DB: si no hay URL, seguimos sin persistencia
@@ -1479,15 +1468,6 @@ async def on_startup():
             log.error(f"DB startup check failed, continuo sin persistencia: {e}")
             db_engine = None
 
-    # Twilio: inicializa si hay credenciales
-    app.state.twilio = None
-    if TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN:
-        try:
-            app.state.twilio = TwilioClient(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN)
-            log.info("Twilio listo ✅")
-        except Exception as e:
-            log.warning(f"Twilio no inicializado: {e}")
-
     # Iniciar tarea de limpieza de sesiones en background
     asyncio.create_task(cleanup_old_sessions())
     log.info("🧹 Tarea de limpieza de sesiones iniciada")
@@ -1571,91 +1551,50 @@ async def fetch_meta_participant_profile(
         return None
 
 
-def _twilio_req_is_valid(request: Request, auth_token: str) -> bool:
-    """Valida la firma de Twilio en webhooks para prevenir solicitudes falsificadas."""
-    if not TWILIO_VALIDATE_SIGNATURE:
-        return True
-
-    if not auth_token:
-        log.warning("TWILIO_VALIDATE_SIGNATURE activado pero auth_token vacío")
+async def whatsapp_service_window_open(tenant_slug: str, recipient: str) -> bool:
+    """Return whether the recipient messaged this tenant within Meta's 24h service window."""
+    recipient_digits = clean_phone_for_wa(recipient)
+    if not db_engine or not tenant_slug or not recipient_digits:
         return False
 
-    try:
-        sig = request.headers.get("X-Twilio-Signature", "")
-        if not sig:
-            log.warning("Solicitud Twilio sin X-Twilio-Signature header")
-            return False
+    async with db_engine.connect() as conn:
+        result = await conn.execute(
+            text("""
+                SELECT created_at
+                FROM messages
+                WHERE tenant_slug = :tenant
+                  AND channel = 'whatsapp_cloud'
+                  AND direction = 'in'
+                  AND regexp_replace(COALESCE(author, ''), '[^0-9]', '', 'g') = :recipient
+                ORDER BY created_at DESC
+                LIMIT 1
+            """),
+            {"tenant": tenant_slug, "recipient": recipient_digits},
+        )
+        last_inbound_at = result.scalar_one_or_none()
 
-        # Construir URL completa usando BACKEND_URL para coincidir con lo que Twilio firmó
-        backend_url = os.getenv("BACKEND_URL", "").rstrip("/")
-        if backend_url:
-            path_with_query = str(request.url).split(request.headers.get("host", ""), 1)[-1]
-            # Reconstruir con scheme+host del BACKEND_URL
-            from urllib.parse import urlparse as _urlparse
-            _parsed = _urlparse(str(request.url))
-            url = backend_url + _parsed.path + (f"?{_parsed.query}" if _parsed.query else "")
-        else:
-            url = str(request.url)
-
-        # Obtener parámetros del form body
-        validator = RequestValidator(auth_token)
-
-        # Para validación, necesitamos los parámetros del POST como dict
-        # RequestValidator espera un dict de strings
-        params = {}
-        if request.method == "POST":
-            # Los parámetros ya están en request.form pero necesitamos convertirlos
-            # Twilio envía application/x-www-form-urlencoded
-            body = getattr(request.state, "_twilio_body", {})
-            params = {k: v for k, v in body.items()}
-
-        is_valid = validator.validate(url, params, sig)
-        if not is_valid:
-            log.warning(f"Firma Twilio inválida para URL: {url}")
-
-        return is_valid
-    except Exception as e:
-        log.error(f"Error validando firma Twilio: {e}")
+    if not isinstance(last_inbound_at, datetime):
         return False
+    if last_inbound_at.tzinfo is None:
+        last_inbound_at = last_inbound_at.replace(tzinfo=timezone.utc)
+    return datetime.now(timezone.utc) - last_inbound_at <= timedelta(hours=24)
 
-async def twilio_send_whatsapp(tenant_slug: str, to_e164: str, text: str, category: Optional[str] = None) -> dict:
-    is_utility = str(category or "").strip().lower() == "utility"
-    if is_utility:
+async def send_meta_whatsapp(tenant_slug: str, to_e164: str, text: str, count_usage: bool = False) -> dict:
+    t = await fetch_tenant(tenant_slug)
+    settings = (t or {}).get("settings") or {}
+    token, phone_number_id = meta_whatsapp_cfg_from_tenant(t)
+    if not t or not token or not phone_number_id or not settings.get("meta_whatsapp_registered_at"):
+        raise RuntimeError("Conecta y registra un número de WhatsApp Cloud API en Integraciones.")
+    if not await whatsapp_service_window_open(tenant_slug, to_e164):
+        raise RuntimeError("El cliente debe escribir primero por WhatsApp. Meta permite mensajes de servicio durante las 24 horas posteriores a su último mensaje.")
+    if count_usage:
         await reserve_utility_message(tenant_slug)
     try:
-        t = await fetch_tenant(tenant_slug)
-        provider = str(((t or {}).get("settings") or {}).get("whatsapp_provider") or "").strip().lower()
-        if provider == "meta_cloud":
-            return await meta_whatsapp_send_text(t, to_e164, text)
-        client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
-        if not client_t:
-            raise RuntimeError("Twilio no configurado para el tenant")
-        _, _, wa_from, _ = twilio_cfg_from_tenant(t)
-        msg = await asyncio.to_thread(
-            client_t.messages.create,
-            from_=wa_from,
-            to=f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164,
-            body=text
-        )
-        return {"sid": msg.sid}
+        return await meta_whatsapp_send_text(t, to_e164, text)
     except Exception:
-        if is_utility:
+        if count_usage:
             await release_utility_message(tenant_slug)
         raise
-
-async def twilio_send_sms(tenant_slug: str, to_e164: str, text: str) -> dict:
-    t = await fetch_tenant(tenant_slug)
-    client_t = get_twilio_client_for_tenant(t) or getattr(app.state, "twilio", None)
-    if not client_t:
-        raise RuntimeError("Twilio no configurado para el tenant")
-    _, _, _, sms_from = twilio_cfg_from_tenant(t)
-    msg = await asyncio.to_thread(
-        client_t.messages.create,
-        from_=sms_from,
-        to=to_e164,
-        body=text
-    )
-    return {"sid": msg.sid}
 
 
 #helpers for meta tokens
@@ -2357,31 +2296,6 @@ async def meta_private_reply_to_comment(page_id: str, page_token: str, comment_i
         r = await cx.post(url, params=_graph_params(page_token), json=payload)
         r.raise_for_status()
         return r.json()
-
-def twilio_cfg_from_tenant(t: dict | None):
-    s = (t or {}).get("settings", {}) or {}
-    provider = (s.get("whatsapp_provider") or "").strip().lower()
-    has_tenant_twilio = bool(s.get("twilio_account_sid") and s.get("twilio_auth_token"))
-
-    if provider == "twilio":
-        sid = s.get("twilio_account_sid")
-        tok = s.get("twilio_auth_token")
-        wa_from = s.get("twilio_whatsapp_from")
-        sms_from = s.get("twilio_sms_from")
-    elif has_tenant_twilio:
-        sid = s.get("twilio_account_sid")
-        tok = s.get("twilio_auth_token")
-        wa_from = s.get("twilio_whatsapp_from")
-        sms_from = s.get("twilio_sms_from")
-    else:
-        sid = tok = wa_from = sms_from = ""
-    return sid, tok, wa_from, sms_from
-
-def get_twilio_client_for_tenant(t: dict | None):
-    sid, tok, _, _ = twilio_cfg_from_tenant(t)
-    if not sid or not tok:
-        return None
-    return TwilioClient(sid, tok)
 
 def meta_whatsapp_cfg_from_tenant(t: dict | None):
     s = (t or {}).get("settings", {}) or {}
@@ -3898,7 +3812,7 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                     "💳 *Stripe* — pagos únicos y suscripciones recurrentes con checkout seguro\n"
                     "📅 *Google Calendar* — agenda de citas automática con invitaciones por email\n"
                     "📘 *Meta (Facebook & Instagram)* — responde DMs y comentarios con IA\n"
-                    "📱 *WhatsApp Business* via Twilio — bot conversacional y notificaciones proactivas\n"
+                    "📱 *WhatsApp Business Platform* con Meta Cloud API — bot conversacional y notificaciones\n"
                     "🔗 *API abierta* — conecta cualquier sistema externo via webhooks"
                 )
                 add_message(sid, "assistant", _msg)
@@ -4585,12 +4499,11 @@ async def get_user_tenants(current = Depends(require_user)):
             )
             fb_count = fb_result.scalar()
 
-            # Verificar si tiene Twilio WhatsApp configurado
             settings = tenant_data.get("settings") or {}
-            has_twilio = bool(
-                settings.get("twilio_account_sid") and
-                settings.get("twilio_auth_token") and
-                settings.get("twilio_whatsapp_from")
+            has_whatsapp_cloud = bool(
+                settings.get("meta_whatsapp_access_token")
+                and settings.get("meta_whatsapp_phone_number_id")
+                and settings.get("meta_whatsapp_registered_at")
             )
             has_google_calendar = bool(
                 settings.get("google_calendar_enabled")
@@ -4606,7 +4519,7 @@ async def get_user_tenants(current = Depends(require_user)):
                 "stripe": bool(tenant_data.get("stripe_acct")),
                 "catalog": bool(tenant_data.get("stripe_acct") or (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))),
                 "web": len(tenant_data.get("web_domains", [])) > 0 if tenant_data.get("web_domains") else False,
-                "whatsapp": has_twilio or bool(tenant_data.get("whatsapp")),
+                "whatsapp": has_whatsapp_cloud,
                 "google_calendar": has_google_calendar,
             }
 
@@ -6328,12 +6241,12 @@ async def admin_send_message(
     platform = parts[0]  # fb, ig o wa
     tenant_slug = current["tenant_slug"]
 
-    # ── WhatsApp: responder vía Twilio ─────────────────────────────────
+    # ── WhatsApp: responder vía Meta Cloud API ─────────────────────────
     if platform == "wa":
         phone_part = parts[1] if len(parts) > 1 else ""
         to_e164 = f"+{phone_part}" if not phone_part.startswith("+") else phone_part
         try:
-            await twilio_send_whatsapp(tenant_slug, to_e164, message)
+            await send_meta_whatsapp(tenant_slug, to_e164, message)
         except Exception as e:
             raise HTTPException(500, f"Error enviando WhatsApp: {e}")
         if db_engine:
@@ -7202,157 +7115,6 @@ async def handle_booking_flow_wa(sid: str, message: str, t: Optional[dict], tena
     return None
 
 
-@app.post("/v1/twilio/whatsapp/webhook")
-async def twilio_whatsapp_webhook(request: Request, tenant: str = Query(default="")):
-    if tenant and not valid_slug(tenant):
-        raise HTTPException(400, "Invalid tenant")
-
-    form = await request.form()
-    # Guardar body para validación de firma
-    request.state._twilio_body = {k: str(v) for k, v in form.items()}
-
-    t = await fetch_tenant(tenant)
-    _, auth_token_for_signature, _, _ = twilio_cfg_from_tenant(t)
-    auth_token_for_signature = auth_token_for_signature or TWILIO_AUTH_TOKEN
-    if not _twilio_req_is_valid(request, auth_token_for_signature):
-        raise HTTPException(403, "Invalid Twilio signature")
-
-    from_raw = str(form.get("From", ""))
-    body_txt = str(form.get("Body", "")).strip()
-    if not from_raw or not body_txt:
-        return Response("<Response></Response>", media_type="application/xml")
-    
-    text_lc = body_txt.lower()
-    phone = norm_phone(from_raw)
-    sid_session = f"wa:{phone}"
-    sid = ensure_session(sid_session)
-    add_message(sid, "user", body_txt)
-    asyncio.create_task(store_event(tenant or "public", sid, "wa_in", {"from": from_raw, "text": body_txt}))
-    asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "in", body_txt, author=from_raw))
-
-    ml_approval_reply = await handle_mercadolibre_approval_command(tenant or "public", from_raw, body_txt)
-    if ml_approval_reply:
-        add_message(sid, "assistant", ml_approval_reply)
-        asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", ml_approval_reply, author="bot"))
-        twiml = MessagingResponse()
-        twiml.message(ml_approval_reply)
-        return Response(str(twiml), media_type="application/xml")
-
-    if t and not tenant_bot_enabled(t):
-        off_msg = ((t.get("settings") or {}).get("bot_off_message") or "El asistente está en pausa. Escríbenos directamente por WhatsApp al enlace habitual.")
-        add_message(sid, "assistant", off_msg)
-        asyncio.create_task(store_event(tenant or "public", sid, "wa_out", {"to": from_raw, "text": off_msg[:MAX_TEXT_LENGTH]}))
-        asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", off_msg, author="bot"))
-        twiml = MessagingResponse()
-        twiml.message(off_msg)
-        return Response(str(twiml), media_type="application/xml")
-
-    # Fast-path: "quiero suscribirme al plan starter/meta"
-    if any(k in text_lc for k in ["compr", "compra", "pagar", "pago", "checkout", "suscrib"]) and ("starter" in text_lc or "meta" in text_lc):
-        plan = "starter" if "starter" in text_lc else "meta"
-        try:
-            prices = _tenant_stripe_prices(t)
-            if plan not in prices:
-                prices = await ensure_prices_for_tenant(t)
-            price_id = prices[plan]
-            session = await _create_checkout_for_any(t, price_id=price_id, qty=1, mode="subscription")
-            answer = f"Listo ✅ Aquí tienes tu enlace de suscripción al plan {plan.title()}: {session['url']}"
-            add_message(sid, "assistant", answer)
-            asyncio.create_task(store_event(tenant or "public", sid, "wa_out", {"to": from_raw, "text": answer[:MAX_TEXT_LENGTH]}))
-            asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", answer, author="bot"))
-            twiml = MessagingResponse()
-            twiml.message(answer)
-            return Response(str(twiml), media_type="application/xml")
-        except Exception as e:
-            log.warning(f"WA fast-path checkout falló: {e}")
-            # si falla, sigue al comportamiento normal con LLM
-
-
-    # Flujo de citas (tiene prioridad sobre el LLM)
-    booking_reply = await handle_booking_flow_wa(sid, body_txt, t, tenant or "public")
-    if booking_reply is not None:
-        add_message(sid, "assistant", booking_reply)
-        asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", booking_reply, author="bot"))
-        twiml = MessagingResponse()
-        twiml.message(booking_reply)
-        return Response(str(twiml), media_type="application/xml")
-
-    catalog_items = await fetch_catalog_for_tenant(t)
-    catalog_summary = summarize_catalog_for_prompt(catalog_items)
-    system_prompt = build_system_for_tenant(t)
-    if catalog_summary:
-        system_prompt = f"{system_prompt}\n\n{catalog_summary}"
-    messages = build_messages_with_history(sid, system_prompt)
-    answer = await generate_answer(messages, tenant)
-
-    # Si el bot mencionó algún producto del catálogo, adjuntar detalles como texto
-    if catalog_items:
-        answer_lc = answer.lower()
-        top_products = _find_top_products(f"{body_txt} {answer}", catalog_items, top_n=2)
-        mentioned = [p for p in top_products if (p.get("name") or "").lower() in answer_lc]
-        if mentioned:
-            # Quitar sugerencias de demo/cotización cuando hay producto concreto
-            import re as _re
-            answer = _re.sub(
-                r"[.!]?\s*(también\s+puedo\s+ayudarte\s+a\s+(cotizarlo|agendar\s+una?\s+demo)[^.!?]*[.!?]?)",
-                "",
-                answer,
-                flags=_re.IGNORECASE
-            ).strip()
-
-            extra_lines = []
-            for p in mentioned:
-                raw = p.get("raw") or {}
-                variants = (raw.get("variants") or [])[:3]
-                store_url = (p.get("url") or "").rsplit("/products/", 1)[0]
-
-                line = f"\n\n*{p.get('name', '')}*"
-                if p.get("url"):
-                    line += f"\n🛍 Ver producto: {p['url']}"
-
-                if len(variants) > 1:
-                    # Mostrar hasta 3 presentaciones con precio y carrito
-                    for v in variants:
-                        v_title = v.get("title", "")
-                        v_price_raw = v.get("price", "")
-                        try:
-                            v_price = f"${float(v_price_raw):,.2f} MXN" if v_price_raw else ""
-                        except (ValueError, TypeError):
-                            v_price = v_price_raw
-                        v_id = v.get("id")
-                        cart_url = f"{store_url}/cart/{v_id}:1" if v_id and store_url else None
-                        line += f"\n\n• *{v_title}* — {v_price}"
-                        if cart_url:
-                            line += f"\n  🛒 {cart_url}"
-                else:
-                    # Producto de una sola presentación
-                    variant_id = (variants[0] if variants else {}).get("id")
-                    cart_url = f"{store_url}/cart/{variant_id}:1" if variant_id and store_url else None
-                    if p.get("price_display"):
-                        line += f"\nPrecio: {p['price_display']}"
-                    if cart_url:
-                        line += f"\n🛒 Agregar al carrito: {cart_url}"
-
-                extra_lines.append(line)
-            answer += "".join(extra_lines)
-
-            # Imagen del primer producto mencionado
-            product_image_url = mentioned[0].get("image") if mentioned else None
-        else:
-            product_image_url = None
-    else:
-        product_image_url = None
-
-    add_message(sid, "assistant", answer)
-    asyncio.create_task(store_event(tenant or "public", sid, "wa_out", {"to": from_raw, "text": answer[:MAX_TEXT_LENGTH]}))
-    asyncio.create_task(log_message(tenant or "public", sid, "whatsapp", "out", answer, author="bot"))
-
-    twiml = MessagingResponse()
-    msg = twiml.message(answer)
-    if product_image_url:
-        msg.media(product_image_url)
-    return Response(str(twiml), media_type="application/xml")
-
 @app.options("/v1/admin/export/leads.csv")
 async def options_export_leads():
     return Response(status_code=204)
@@ -7507,67 +7269,6 @@ async def stripe_dashboard_tenant(tenant_slug: str = Query(...), token: str = Qu
         from fastapi.responses import RedirectResponse
         return RedirectResponse(url=login_link.url)
 
-#----------WhatsApp Activation Request --------------
-@app.post("/v1/admin/whatsapp/request-activation")
-async def whatsapp_request_activation(body: dict, current = Depends(require_user)):
-    """
-    Recibe una solicitud de activación de WhatsApp del cliente y envía un correo al equipo.
-    Body: { business_name, phone_number, contact_email, additional_info }
-    """
-    tenant_slug = current["tenant_slug"]
-    user_email = current.get("email", "unknown")
-
-    business_name = body.get("business_name", "").strip()
-    phone_number = body.get("phone_number", "").strip()
-    contact_email = body.get("contact_email", "").strip()
-    additional_info = body.get("additional_info", "").strip()
-
-    if not business_name or not phone_number or not contact_email:
-        raise HTTPException(400, "business_name, phone_number y contact_email son requeridos")
-
-    # Enviar correo al equipo de Acidia
-    import resend
-
-    resend_api_key = os.getenv("RESEND_API_KEY")
-    if not resend_api_key:
-        print("⚠️ RESEND_API_KEY no configurado, no se puede enviar correo de solicitud")
-        raise HTTPException(500, "Servicio de correo no configurado")
-
-    resend.api_key = resend_api_key
-
-    # Email para el equipo
-    email_body = f"""
-    <h2>Nueva Solicitud de Activación de WhatsApp</h2>
-
-    <h3>Información del Cliente:</h3>
-    <ul>
-        <li><strong>Tenant:</strong> {tenant_slug}</li>
-        <li><strong>Email de Usuario:</strong> {user_email}</li>
-        <li><strong>Nombre del Negocio:</strong> {business_name}</li>
-        <li><strong>Número de Teléfono:</strong> {phone_number}</li>
-        <li><strong>Email de Contacto:</strong> {contact_email}</li>
-    </ul>
-
-    {f'<h3>Información Adicional:</h3><p>{additional_info}</p>' if additional_info else ''}
-
-    <hr>
-    <p><small>Esta solicitud fue enviada desde el dashboard de Acidia.</small></p>
-    """
-
-    try:
-        resend.Emails.send({
-            "from": "Acidia Platform <noreply@acidia.app>",
-            "to": ["info@acidia.app"],
-            "subject": f"Nueva Solicitud WhatsApp - {business_name}",
-            "html": email_body
-        })
-        print(f"✅ Solicitud de WhatsApp enviada para tenant {tenant_slug}")
-    except Exception as e:
-        print(f"❌ Error enviando correo de solicitud WhatsApp: {e}")
-        raise HTTPException(500, "Error al enviar solicitud")
-
-    return {"success": True, "message": "Solicitud enviada correctamente"}
-
 #----------WhatsApp Cloud API / Embedded Signup --------------
 @app.get("/v1/admin/whatsapp/cloud/config")
 async def whatsapp_cloud_config(current = Depends(require_user)):
@@ -7576,15 +7277,31 @@ async def whatsapp_cloud_config(current = Depends(require_user)):
         raise HTTPException(404, "Tenant no encontrado")
     settings = tenant.get("settings") or {}
     connected = bool(settings.get("meta_whatsapp_access_token") and settings.get("meta_whatsapp_phone_number_id"))
+    backend_url = (
+        os.getenv("BACKEND_URL", "").strip()
+        or os.getenv("STAGING_BACKEND_URL", "").strip()
+    ).rstrip("/")
+    missing_configuration = []
+    if not os.getenv("META_APP_ID", "").strip():
+        missing_configuration.append("META_APP_ID")
+    if not os.getenv("META_APP_SECRET", "").strip():
+        missing_configuration.append("META_APP_SECRET")
+    if not os.getenv("META_VERIFY_TOKEN", "").strip():
+        missing_configuration.append("META_VERIFY_TOKEN")
+    if not META_WHATSAPP_CONFIG_ID:
+        missing_configuration.append("META_WHATSAPP_CONFIG_ID")
+    if not backend_url:
+        missing_configuration.append("BACKEND_URL or STAGING_BACKEND_URL")
+    ready = not missing_configuration
     return {
         "app_id": os.getenv("META_APP_ID", "").strip(),
         "config_id": META_WHATSAPP_CONFIG_ID,
         "graph_version": META_GRAPH_API_VERSION,
         "signup_version": META_WHATSAPP_EMBEDDED_SIGNUP_VERSION,
-        "ready": bool(os.getenv("META_APP_ID", "").strip() and os.getenv("META_APP_SECRET", "").strip() and os.getenv("META_VERIFY_TOKEN", "").strip() and META_WHATSAPP_CONFIG_ID),
-        "webhook_url": f"{os.getenv('BACKEND_URL', '').rstrip('/')}/v1/meta/webhook" if os.getenv("BACKEND_URL", "").strip() else "",
+        "ready": ready,
+        "missing_configuration": missing_configuration,
+        "webhook_url": f"{backend_url}/v1/meta/webhook" if backend_url else "",
         "connected": connected,
-        "provider": settings.get("whatsapp_provider") if connected else None,
         "phone_number_id": settings.get("meta_whatsapp_phone_number_id") if connected else None,
         "display_phone_number": settings.get("meta_whatsapp_display_phone_number") if connected else None,
         "waba_id": settings.get("meta_whatsapp_waba_id") if connected else None,
@@ -7599,6 +7316,7 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
     waba_id = str(body.get("waba_id") or "").strip()
     phone_number_id = str(body.get("phone_number_id") or "").strip()
     business_id = str(body.get("business_id") or "").strip()
+    business_app_onboarding = body.get("business_app_onboarding") is True
     if not code or not waba_id.isdigit() or not phone_number_id.isdigit():
         raise HTTPException(400, "Faltan el código de autorización o los IDs válidos de WhatsApp.")
     app_id = os.getenv("META_APP_ID", "").strip()
@@ -7655,6 +7373,8 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
     if not tenant:
         raise HTTPException(404, "Tenant no encontrado")
     settings = dict(tenant.get("settings") or {})
+    for legacy_key in ("twilio_account_sid", "twilio_auth_token", "twilio_whatsapp_from", "twilio_sms_from", "whatsapp_provider"):
+        settings.pop(legacy_key, None)
     settings.update({
         "meta_whatsapp_access_token": access_token,
         "meta_whatsapp_phone_number_id": phone_number_id,
@@ -7665,15 +7385,24 @@ async def whatsapp_cloud_complete(body: dict, current = Depends(require_user)):
         "meta_whatsapp_connected_at": datetime.now(timezone.utc).isoformat(),
         "meta_whatsapp_token_expires_at": token_expires_at,
     })
+    if business_app_onboarding:
+        settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
+    else:
+        settings.pop("meta_whatsapp_registered_at", None)
     await merge_tenant_settings(tenant_slug, settings)
+    registered = business_app_onboarding
     return {
         "ok": True,
         "connected": True,
         "phone_number_id": phone_number_id,
         "display_phone_number": phone.get("display_phone_number"),
         "waba_id": waba_id,
-        "registered": False,
-        "message": "WhatsApp Cloud API conectado. Falta registrar el número con tu PIN de 6 dígitos."
+        "registered": registered,
+        "message": (
+            "WhatsApp Business App conectado con Meta Cloud API."
+            if registered
+            else "WhatsApp Cloud API conectado. Falta registrar el número con tu PIN de 6 dígitos."
+        )
     }
 
 
@@ -7700,7 +7429,6 @@ async def whatsapp_cloud_register(body: dict, current = Depends(require_user)):
         log.warning("WhatsApp phone registration failed: HTTP %s", response.status_code)
         raise HTTPException(400, "Meta no pudo registrar el número. Verifica el PIN y el estado del número en WhatsApp Manager.")
     settings["meta_whatsapp_registered_at"] = datetime.now(timezone.utc).isoformat()
-    settings["whatsapp_provider"] = "meta_cloud"
     await merge_tenant_settings(current["tenant_slug"], settings)
     return {"ok": True, "registered": True, "message": "Número registrado correctamente en WhatsApp Cloud API."}
 
@@ -7711,111 +7439,28 @@ async def whatsapp_cloud_disconnect(current = Depends(require_user)):
     if not tenant:
         raise HTTPException(404, "Tenant no encontrado")
     settings = dict(tenant.get("settings") or {})
+    access_token = str(settings.get("meta_whatsapp_access_token") or "")
+    waba_id = str(settings.get("meta_whatsapp_waba_id") or "")
+    if access_token and waba_id:
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as cx:
+                unsubscribe = await cx.delete(
+                    f"{META_WHATSAPP_GRAPH}/{waba_id}/subscribed_apps",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+            if unsubscribe.status_code >= 400:
+                log.warning("WhatsApp WABA unsubscribe failed: HTTP %s", unsubscribe.status_code)
+        except Exception as e:
+            log.warning("WhatsApp WABA unsubscribe failed during disconnect: %s", e)
     for key in (
         "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
         "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
         "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
+        "twilio_account_sid", "twilio_auth_token", "twilio_whatsapp_from", "twilio_sms_from", "whatsapp_provider",
     ):
         settings.pop(key, None)
-    if settings.get("whatsapp_provider") == "meta_cloud":
-        settings.pop("whatsapp_provider", None)
     await merge_tenant_settings(current["tenant_slug"], settings)
     return {"ok": True, "connected": False}
-
-
-#----------Integración Twilio WhatsApp --------------
-@app.post("/v1/admin/twilio/configure")
-async def twilio_configure(body: dict, current = Depends(require_user)):
-    """
-    Configura las credenciales de Twilio para un tenant.
-    Body: { account_sid, auth_token, whatsapp_from }
-    """
-    tenant_slug = current["tenant_slug"]
-    t = await fetch_tenant(tenant_slug)
-    if not t:
-        raise HTTPException(404, "Tenant no encontrado")
-
-    account_sid = (body.get("account_sid") or "").strip()
-    auth_token = (body.get("auth_token") or "").strip()
-    whatsapp_from = (body.get("whatsapp_from") or "").strip()
-
-    if not account_sid or not auth_token:
-        raise HTTPException(400, "account_sid y auth_token son requeridos")
-
-    # Validar formato del número de WhatsApp
-    if whatsapp_from and not whatsapp_from.startswith("whatsapp:"):
-        whatsapp_from = f"whatsapp:{whatsapp_from}"
-
-    # Guardar en settings del tenant
-    settings = (t.get("settings") or {}).copy()
-    settings["twilio_account_sid"] = account_sid
-    settings["twilio_auth_token"] = auth_token
-    settings["whatsapp_provider"] = "twilio"
-    if whatsapp_from:
-        settings["twilio_whatsapp_from"] = whatsapp_from
-
-    await merge_tenant_settings(tenant_slug, settings)
-
-    return {
-        "success": True,
-        "message": "Credenciales de Twilio guardadas correctamente",
-        "provider": "twilio",
-        "webhook_url": f"{os.getenv('BACKEND_URL', 'https://acidia.app')}/v1/twilio/whatsapp/webhook?tenant={tenant_slug}"
-    }
-
-
-@app.post("/v1/admin/twilio/test")
-async def twilio_test_connection(body: dict, current = Depends(require_user)):
-    """
-    Prueba la conexión con Twilio enviando un mensaje de prueba.
-    Body: { to: "+525512345678" }
-    """
-    tenant_slug = current["tenant_slug"]
-    t = await fetch_tenant(tenant_slug)
-    if not t:
-        raise HTTPException(404, "Tenant no encontrado")
-
-    to = (body.get("to") or "").strip()
-    if not to:
-        raise HTTPException(400, "El campo 'to' es requerido")
-
-    # Normalizar número
-    to_e164 = norm_phone(to)
-    if not to_e164:
-        raise HTTPException(400, "Número de teléfono inválido")
-
-    # Obtener cliente de Twilio según el proveedor activo del tenant
-    client_t = get_twilio_client_for_tenant(t)
-    if not client_t:
-        raise HTTPException(400, "WhatsApp no está configurado para este tenant. Configura primero las credenciales de Twilio.")
-
-    _, _, wa_from, _ = twilio_cfg_from_tenant(t)
-    if not wa_from:
-        raise HTTPException(400, "Número de WhatsApp no configurado")
-
-    # Enviar mensaje de prueba
-    try:
-        test_message = f"✅ Conexión exitosa! Tu bot de {(t.get('name') or tenant_slug)} está listo para automatizar WhatsApp."
-
-        message = client_t.messages.create(
-            from_=wa_from,
-            to=f"whatsapp:{to_e164}",
-            body=test_message
-        )
-
-        return {
-            "success": True,
-            "message": "Mensaje de prueba enviado correctamente",
-            "message_sid": message.sid,
-            "to": to_e164
-        }
-    except Exception as e:
-        log.error(f"Error enviando mensaje de prueba Twilio: {e}")
-        return {
-            "success": False,
-            "error": str(e),
-            "message": "Error al enviar mensaje de prueba. Verifica tus credenciales."
-        }
 
 
 # In-memory nonce store: state → tenant_slug  (TTL 10 min)
@@ -8382,7 +8027,7 @@ async def mercadolibre_create_draft(body: MercadoLibreDraftIn, current=Depends(r
         f"Respuesta propuesta:\n{draft_text}\n\n"
         f"Responde APROBAR {row.id} para publicarla o RECHAZAR {row.id} para descartarla."
     )
-    await twilio_send_whatsapp(current["tenant_slug"], str(target_phone), approval_message, category="utility")
+    await send_meta_whatsapp(current["tenant_slug"], str(target_phone), approval_message, count_usage=True)
     return {"ok": True, "pending_answer_id": row.id, "draft_text": draft_text, "sent_to": target_phone}
 
 
@@ -8598,29 +8243,6 @@ def _verify_shopify_hmac(body: bytes, hmac_header: str, secret: str) -> bool:
     return _hmac.compare_digest(computed, hmac_header)
 
 
-async def _acidia_send_whatsapp(to_e164: str, text: str) -> dict:
-    """
-    Envía WA desde el número global de Acidia (conmutador),
-    independiente del tenant. Usa TWILIO_ACCOUNT_SID / TWILIO_WHATSAPP_FROM del entorno.
-    """
-    client_global = getattr(app.state, "twilio", None)
-    if not client_global:
-        raise RuntimeError("Twilio global de Acidia no configurado (TWILIO_ACCOUNT_SID)")
-    wa_from = os.getenv("TWILIO_WHATSAPP_FROM", "").strip()
-    if not wa_from:
-        raise RuntimeError("TWILIO_WHATSAPP_FROM no configurado")
-    if not wa_from.startswith("whatsapp:"):
-        wa_from = f"whatsapp:{wa_from}"
-    to_fmt = f"whatsapp:{to_e164}" if not to_e164.startswith("whatsapp:") else to_e164
-    msg = await asyncio.to_thread(
-        client_global.messages.create,
-        from_=wa_from,
-        to=to_fmt,
-        body=text,
-    )
-    return {"sid": msg.sid}
-
-
 @app.post("/v1/shopify/orders/webhook")
 async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
     """
@@ -8630,7 +8252,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
     Ejecuta DOS flujos de notificación independientes:
       1. Acidia (conmutador global) → número de notificaciones del tenant
          (orders_notify_phone en settings del tenant)
-      2. Bot del tenant (su propio Twilio/WA Business) → cliente final
+      2. WhatsApp Cloud API del tenant → cliente final
          (teléfono en la orden de Shopify)
     """
     if not valid_slug(tenant):
@@ -8700,7 +8322,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
             f"💰 Total: {total} {currency}"
         )
         try:
-            await _acidia_send_whatsapp(f"+{notify_phone}", msg_tenant)
+            await send_meta_whatsapp(tenant, f"+{notify_phone}", msg_tenant)
             asyncio.create_task(log_message(tenant, f"shopify:{order_number}", "whatsapp", "out", msg_tenant, author="acidia-bot"))
             result["tenant_notified"] = True
             result["tenant_to"] = f"+{notify_phone}"
@@ -8724,7 +8346,7 @@ async def shopify_orders_webhook(request: Request, tenant: str = Query(...)):
             f"¿Tienes alguna pregunta? Responde este mensaje y te ayudamos."
         )
         try:
-            await twilio_send_whatsapp(tenant, f"+{customer_phone}", msg_customer, category="utility")
+            await send_meta_whatsapp(tenant, f"+{customer_phone}", msg_customer, count_usage=True)
             asyncio.create_task(store_event(tenant, f"shopify:{order_number}", "shopify_order_wa_out", {"to": customer_phone, "order_number": order_number}))
             asyncio.create_task(log_message(tenant, f"shopify:{order_number}", "whatsapp", "out", msg_customer, author="bot"))
             result["customer_notified"] = True
@@ -8757,72 +8379,12 @@ async def shopify_order_webhook_url(current = Depends(require_feature("shopify")
             f"3. URL del webhook: {webhook_url}",
             "4. Copia el 'Signing secret' que Shopify genera y guárdalo en settings del tenant como 'shopify_webhook_secret'",
             "5. Para recibir notificaciones como dueño/admin: guarda tu número en settings del tenant como 'orders_notify_phone' (ej. +521234567890) — Acidia te enviará un WA por cada orden nueva",
-            "6. Para notificar al cliente final: asegúrate de que tu Twilio esté configurado (el bot del tenant es quien envía ese mensaje)",
+            "6. Conecta y registra WhatsApp Cloud API en Integraciones para notificar al cliente final",
         ],
         "flows": {
-            "tenant_alert": "Acidia (conmutador global) → orders_notify_phone del tenant",
-            "customer_confirmation": "Bot del tenant (su Twilio/WA Business) → teléfono del cliente en la orden",
+            "tenant_alert": "WhatsApp Cloud API conectado al tenant → orders_notify_phone",
+            "customer_confirmation": "WhatsApp Cloud API conectado al tenant → teléfono del cliente en la orden",
         },
-    }
-
-
-@app.get("/v1/admin/twilio/webhook-url")
-async def twilio_get_webhook_url(current = Depends(require_user)):
-    """
-    Obtiene la URL del webhook para configurar en Twilio.
-    """
-    tenant_slug = current["tenant_slug"]
-    backend_url = os.getenv("BACKEND_URL", "https://acidia.app")
-
-    return {
-        "webhook_url": f"{backend_url}/v1/twilio/whatsapp/webhook?tenant={tenant_slug}",
-        "instructions": [
-            "1. Ve a https://console.twilio.com/us1/develop/sms/settings/whatsapp-sender",
-            "2. Selecciona tu número de WhatsApp",
-            "3. En 'When a message comes in', pega la URL del webhook",
-            "4. Método: HTTP POST",
-            "5. Guarda los cambios"
-        ]
-    }
-
-
-@app.get("/v1/admin/twilio/status")
-async def twilio_get_status(current = Depends(require_user)):
-    """
-    Verifica el estado de la configuración de Twilio para el tenant.
-    """
-    tenant_slug = current["tenant_slug"]
-    t = await fetch_tenant(tenant_slug)
-    if not t:
-        raise HTTPException(404, "Tenant no encontrado")
-
-    settings = t.get("settings") or {}
-    provider = (settings.get("whatsapp_provider") or "").strip().lower()
-    has_account_sid = bool(settings.get("twilio_account_sid"))
-    has_auth_token = bool(settings.get("twilio_auth_token"))
-    has_whatsapp_from = bool(settings.get("twilio_whatsapp_from"))
-    acidia_available = bool(TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN and TWILIO_WHATSAPP_FROM)
-
-    if not provider:
-        provider = "twilio" if has_account_sid and has_auth_token and has_whatsapp_from else "none"
-    if provider == "demo":
-        provider = "none"
-
-    is_configured = (
-        (provider == "twilio" and has_account_sid and has_auth_token and has_whatsapp_from)
-    )
-    active_whatsapp_from = settings.get("twilio_whatsapp_from")
-
-    return {
-        "configured": is_configured,
-        "provider": provider,
-        "demo_available": acidia_available,
-        "acidia_available": acidia_available,
-        "has_account_sid": has_account_sid,
-        "has_auth_token": has_auth_token,
-        "has_whatsapp_from": has_whatsapp_from,
-        "whatsapp_from": active_whatsapp_from if is_configured else None,
-        "webhook_url": f"{os.getenv('BACKEND_URL', 'https://acidia.app')}/v1/twilio/whatsapp/webhook?tenant={tenant_slug}"
     }
 
 
@@ -9575,7 +9137,11 @@ async def admin_list_all_tenants(request: Request):
             d["integrations"] = {
                 "facebook": fb_count > 0,
                 "stripe": bool(d.get("stripe_acct") or settings.get("stripe_acct")),
-                "whatsapp": bool(settings.get("twilio_whatsapp_from") or d.get("whatsapp")),
+                "whatsapp": bool(
+                    settings.get("meta_whatsapp_access_token")
+                    and settings.get("meta_whatsapp_phone_number_id")
+                    and settings.get("meta_whatsapp_registered_at")
+                ),
                 "catalog": bool(d.get("stripe_acct") or settings.get("stripe_acct") or (settings.get("shopify_domain") and (settings.get("shopify_admin_token") or settings.get("shopify_storefront_token")))),
                 "google_calendar": bool(settings.get("google_calendar_enabled")),
             }
@@ -9874,7 +9440,7 @@ async def stripe_checkout_send_whatsapp(body: SendWaCheckoutIn, tenant: str = Qu
     to_e164 = norm_phone(to)
     txt = f"Hola 👋 Aquí tienes tu enlace de pago seguro: {url}\n\nSi necesitas ayuda, responde este WhatsApp."
     try:
-        await twilio_send_whatsapp(tenant, to_e164, txt, category="utility")
+        await send_meta_whatsapp(tenant, to_e164, txt, count_usage=True)
     except Exception as e:
         log.error(f"WA send error: {e}")
         raise HTTPException(502, "No se pudo enviar el WhatsApp")

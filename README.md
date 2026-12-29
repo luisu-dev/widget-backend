@@ -1,6 +1,6 @@
 # ZIA: Multi-Tenant Chatbot Backend
 
-ZIA is a powerful, multi-tenant chatbot backend designed to provide intelligent, automated conversations across multiple platforms. Built with FastAPI, it integrates seamlessly with Meta (Facebook and Instagram), WhatsApp (via Twilio), and Stripe for payments, making it a comprehensive solution for businesses looking to enhance customer engagement and automate sales.
+ZIA is a powerful, multi-tenant chatbot backend designed to provide intelligent, automated conversations across multiple platforms. Built with FastAPI, it integrates with Meta (Facebook, Instagram, and WhatsApp Cloud API) and Stripe for payments, helping businesses automate customer engagement and sales.
 
 The platform is designed to be highly customizable for each tenant, allowing for unique branding, conversational flows, and business logic.
 
@@ -10,7 +10,7 @@ The platform is designed to be highly customizable for each tenant, allowing for
 - **AI-Powered Conversations**: Leverages OpenAI's GPT models to provide natural and intelligent responses. System prompts can be dynamically customized for each tenant to match their brand's voice and policies.
 - **Cross-Platform Integration**:
     - **Meta**: Responds to comments and direct messages on Facebook pages and Instagram accounts.
-    - **WhatsApp**: Engages with customers through WhatsApp using the Twilio API.
+    - **WhatsApp**: Connects each business number directly through Meta WhatsApp Cloud API and Embedded Signup.
     - **Web**: A customizable chat widget that can be embedded on any website.
 - **Integrated Payments with Stripe**:
     - **Stripe Connect**: Onboard tenants with their own Stripe accounts for direct payment processing.
@@ -31,7 +31,7 @@ The application is built around a modern Python backend, designed for scalabilit
 - **Database**: **PostgreSQL** is used for data persistence, storing information about tenants, leads, and events. **SQLAlchemy** serves as the ORM for database interactions.
 - **AI Engine**: **OpenAI API** is used for generating chat responses.
 - **Integrations**:
-    - **Twilio API**: For sending and receiving WhatsApp messages.
+    - **Meta WhatsApp Cloud API**: For onboarding business numbers and sending and receiving messages.
     - **Meta Graph API**: For interacting with Facebook and Instagram.
     - **Stripe API**: For handling payments, subscriptions, and Stripe Connect.
 - **Deployment**: The application is container-friendly and can be deployed on any platform that supports Python ASGI applications. The `runtime.txt` suggests it's ready for PaaS providers like Heroku or Render.
@@ -50,7 +50,7 @@ A typical request flow for a web chat is as follows:
 - Python 3.9+
 - PostgreSQL 12+
 - An OpenAI API key
-- Accounts for Twilio, Meta Developer, and Stripe (optional, for full functionality)
+- Meta Developer account and Stripe (optional, for full functionality)
 
 ### Installation
 
@@ -90,10 +90,11 @@ A typical request flow for a web chat is as follows:
     # Meta (Facebook/Instagram)
     META_VERIFY_TOKEN="your-meta-webhook-verify-token"
 
-    # Twilio (for WhatsApp)
-    TWILIO_ACCOUNT_SID="your-twilio-account-sid"
-    TWILIO_AUTH_TOKEN="your-twilio-auth-token"
-    TWILIO_WHATSAPP_FROM="whatsapp:+14155238886" # Your Twilio WhatsApp number
+    # WhatsApp Cloud API / Embedded Signup
+    META_WHATSAPP_CONFIG_ID="your-embedded-signup-configuration-id"
+    META_GRAPH_API_VERSION="v27.0"
+    META_WHATSAPP_EMBEDDED_SIGNUP_VERSION="v5"
+    BACKEND_URL="https://your-backend.example.com"
 
     # Stripe
     STRIPE_SECRET_KEY="your-stripe-secret-key"
@@ -130,7 +131,7 @@ A typical request flow for a web chat is as follows:
 ### Webhooks
 
 -   `GET, POST /v1/meta/webhook`: Handles webhooks from the Meta platform. The `GET` request is for the initial verification challenge, and the `POST` request receives events like new messages and comments.
--   `POST /v1/twilio/whatsapp/webhook`: The endpoint for receiving incoming WhatsApp messages from Twilio.
+-   `GET, POST /v1/meta/webhook`: Meta webhook verification and WhatsApp Cloud API messages.
 -   `POST /v1/stripe/webhook`: Receives events from Stripe, such as `checkout.session.completed` and `invoice.paid`.
 
 ### Tenant & Catalog
@@ -187,11 +188,11 @@ curl -X POST "http://localhost:8000/v1/tenants" \
     3.  Use the `META_VERIFY_TOKEN` from your `.env` file as the webhook verification token.
     4.  Store the Page ID, Page Access Token, and Instagram User ID in the tenant's `settings` in the database (`fb_page_id`, `fb_page_token`, `ig_user_id`).
 
--   **Twilio (WhatsApp)**:
-    1.  Get your Account SID, Auth Token, and a Twilio WhatsApp number.
-    2.  Set the `TWILIO_*` variables in your `.env` file.
-    3.  For tenant-specific numbers, store them in the tenant's `settings` (`twilio_account_sid`, `twilio_auth_token`, `twilio_whatsapp_from`).
-    4.  Configure the Twilio webhook for incoming messages to point to `https://your-domain.com/v1/twilio/whatsapp/webhook?tenant=<slug>`.
+-   **WhatsApp Cloud API**:
+    1. Configure Meta Facebook Login for Business and WhatsApp Embedded Signup.
+    2. Set `META_WHATSAPP_CONFIG_ID`, `META_GRAPH_API_VERSION`, and the public HTTPS backend URL.
+    3. Configure `https://your-backend.example.com/v1/meta/webhook` and subscribe `whatsapp_business_account` to `messages`.
+    4. Customers connect and register their existing business number from Dashboard → Integrations → WhatsApp.
 
 -   **Stripe**:
     1.  Set your global Stripe keys in the `.env` file.

@@ -26,12 +26,12 @@
       "price": "$500 MXN/month (+VAT) — 200 messages included",
       "sections": [
         { "title": "Highlights", "items": ["Serves customers directly on WhatsApp with AI", "Answers questions, qualifies leads, and shares purchase links", "Detects purchase intent and guides customers toward closing the sale"] },
-        { "title": "Price and messages", "body": "The plan includes 200 messages within the WhatsApp service window.", "items": ["$500 MXN/month (+VAT) — 200 messages included", "Additional message add-on: +$500 MXN/month for 500 extra messages", "With the extra add-on, the total increases to 700 messages per month", "WhatsApp number rental: $6.25 USD/month paid by the client (charged by Twilio/Meta, not included in this plan)"] },
+        { "title": "Price and messages", "body": "The plan includes 200 messages within the WhatsApp service window.", "items": ["$500 MXN/month (+VAT) — 200 messages included", "Additional message add-on: +$500 MXN/month for 500 extra messages", "With the extra add-on, the total increases to 700 messages per month", "Meta WhatsApp messaging fees, if applicable, are billed directly to the client"] },
         { "title": "Includes", "items": ["WhatsApp channel setup to receive and answer messages", "Automatic AI replies adapted to the business", "Flows to answer questions, capture customer data, and move sales opportunities forward", "Purchase or payment links based on the active integration: Shopify, Mercado Libre, WooCommerce, or Stripe"] },
         { "title": "WhatsApp functions", "items": ["Conversational WhatsApp support with business context", "Lead capture and qualification from incoming messages", "Purchase-intent follow-up and closing with purchase links", "Order notifications to the business or customer when applicable"] },
         { "title": "Deliverables", "items": ["Enabled number or access method", "Operational flow and testing checklist"] },
-        { "title": "Additional client costs", "items": ["Twilio number rental: about $6.25 USD/month (billed directly by Twilio)", "Messages outside the plan: $500 MXN/month for 500 additional messages", "Preapproved proactive templates by Meta (if applicable)"] },
-        { "title": "Requirements", "items": ["WhatsApp number available to activate or connect", "Twilio number rental when using a Twilio-managed number", "Catalog, store, or payment provider configured when purchase links are needed"] }
+        { "title": "Additional client costs", "items": ["WhatsApp messaging fees, if applicable, are billed directly by Meta", "Messages outside the plan: $500 MXN/month for 500 additional messages", "Preapproved proactive templates by Meta (if applicable)"] },
+        { "title": "Requirements", "items": ["WhatsApp number available to activate or connect", "WhatsApp Business account eligible for connection through Meta Embedded Signup", "Catalog, store, or payment provider configured when purchase links are needed"] }
       ]
     },
     {

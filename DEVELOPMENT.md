@@ -32,7 +32,7 @@ widget-backend/
 - Cuentas en:
   - OpenAI (para el chatbot)
   - Facebook Developers (para Meta/Instagram)
-  - Twilio (para WhatsApp, opcional)
+  - Meta WhatsApp Cloud API (Embedded Signup)
   - Stripe (para pagos, opcional)
 
 ## Configuración Inicial
