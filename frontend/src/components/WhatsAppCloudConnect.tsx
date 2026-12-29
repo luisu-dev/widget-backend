@@ -46,6 +46,7 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
   const [registering, setRegistering] = useState(false);
   const [pin, setPin] = useState('');
   const [feedback, setFeedback] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [configLoadError, setConfigLoadError] = useState('');
   const signupInfoRef = useRef<SignupInfo | null>(null);
   const authCodeRef = useRef<string | null>(null);
   const completedRef = useRef(false);
@@ -56,10 +57,17 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
         headers: { Authorization: 'Bearer ' + token }
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.detail || 'No se pudo consultar la conexión de WhatsApp.');
+      if (!response.ok) {
+        if (response.status === 404) {
+          throw new Error('El backend conectado al Preview no tiene el endpoint de WhatsApp Cloud API. Revisa VITE_API_BASE/VITE_API_URL y actualiza el backend de staging.');
+        }
+        throw new Error(data.detail || 'No se pudo consultar la conexión de WhatsApp.');
+      }
       setConfig(data);
+      setConfigLoadError('');
     } catch (error: any) {
-      setFeedback({ type: 'error', text: error.message || 'Error consultando WhatsApp Cloud API.' });
+      setConfig(null);
+      setConfigLoadError(error.message || 'No se pudo consultar la configuración en el backend.');
     } finally {
       setLoading(false);
     }
@@ -269,7 +277,11 @@ export default function WhatsAppCloudConnect({ token, onConnectionChange }: Prop
         </div>
       ) : (
         <div className="space-y-3">
-          {!config?.ready && (
+          {configLoadError ? (
+            <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-200">
+              {configLoadError}
+            </div>
+          ) : !config?.ready && (
             <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-200">
               Para habilitar la conexión, configura en el backend: {(config?.missing_configuration || ['META_APP_ID', 'META_APP_SECRET', 'META_VERIFY_TOKEN', 'META_WHATSAPP_CONFIG_ID', 'BACKEND_URL o STAGING_BACKEND_URL']).join(', ')}.
             </div>
