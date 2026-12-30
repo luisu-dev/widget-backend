@@ -7454,14 +7454,21 @@ async def whatsapp_cloud_disconnect(current = Depends(require_user)):
                 log.warning("WhatsApp WABA unsubscribe failed: HTTP %s", unsubscribe.status_code)
         except Exception as e:
             log.warning("WhatsApp WABA unsubscribe failed during disconnect: %s", e)
-    for key in (
-        "meta_whatsapp_access_token", "meta_whatsapp_phone_number_id", "meta_whatsapp_waba_id",
-        "meta_whatsapp_business_id", "meta_whatsapp_display_phone_number", "meta_whatsapp_verified_name",
-        "meta_whatsapp_connected_at", "meta_whatsapp_registered_at", "meta_whatsapp_token_expires_at",
-        "twilio_account_sid", "twilio_auth_token", "twilio_whatsapp_from", "twilio_sms_from", "whatsapp_provider",
-    ):
-        settings.pop(key, None)
-    await merge_tenant_settings(current["tenant_slug"], settings)
+    async with db_engine.begin() as conn:
+        await conn.execute(text("""
+            UPDATE tenants
+            SET settings = COALESCE(settings, '{}'::jsonb) - ARRAY[
+                    'meta_whatsapp_access_token', 'meta_whatsapp_phone_number_id',
+                    'meta_whatsapp_waba_id', 'meta_whatsapp_business_id',
+                    'meta_whatsapp_display_phone_number', 'meta_whatsapp_verified_name',
+                    'meta_whatsapp_connected_at', 'meta_whatsapp_registered_at',
+                    'meta_whatsapp_token_expires_at', 'twilio_account_sid',
+                    'twilio_auth_token', 'twilio_whatsapp_from', 'twilio_sms_from',
+                    'whatsapp_provider'
+                ],
+                updated_at = NOW()
+            WHERE slug = :slug
+        """), {"slug": current["tenant_slug"]})
     return {"ok": True, "connected": False}
 
 
