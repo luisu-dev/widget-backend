@@ -128,7 +128,7 @@ ALLOWED_ORIGIN_REGEX = (os.getenv("ALLOWED_ORIGIN_REGEX", "") or "").strip()
 DATABASE_URL   = os.getenv("DATABASE_URL", "")
 DB_DRIVER      = (os.getenv("DB_DRIVER", "asyncpg") or "").strip().lower()  # 'asyncpg' | 'psycopg'
 USE_MOCK       = as_bool(os.getenv("USE_MOCK"), False)
-OPENAI_MODEL   = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+OPENAI_MODEL   = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 RATE_LIMIT     = env_int("RATE_LIMIT", 20)
 RATE_WINDOW_SECONDS = env_int("RATE_WINDOW_SECONDS", 10)
 ADMIN_KEY      = os.getenv("ADMIN_KEY", "")
@@ -209,7 +209,10 @@ ZIA_SYSTEM_PROMPT = (
     "Eres el asistente de {brand}. "
     "Objetivo: resolver dudas frecuentes, sugerir soluciones y guiar al usuario a la siguiente acción. "
     "Tono: cálido y directo. Español por defecto; si el usuario cambia de idioma, adáptate. "
-    "Políticas: no inventes precios ni promesas; si faltan datos, dilo y ofrece agendar demo o cotización. "
+    "Políticas: responde preguntas sobre la empresa únicamente con los datos explícitos del contexto de negocio y la conversación. "
+    "No completes ni adivines dominios, teléfonos, direcciones, nombres, precios, productos, disponibilidad o políticas. "
+    "Si un dato no aparece explícitamente en el contexto, di que no tienes ese dato confirmado y ofrece una forma de contacto. "
+    "No trates ejemplos, suposiciones ni datos de otras empresas como información de esta marca. "
     "No pidas datos sensibles; para contacto, solo nombre y email o WhatsApp cuando el usuario acepte. "
     "Interpreta con base en los últimos 5 pasos de la conversación. "
     "Acciones (menciónalas cuando encajen): • Agendar demo • Cotizar proyecto • Automatizar WhatsApp/Meta • Hablar por WhatsApp. "
@@ -2356,6 +2359,12 @@ def build_system_for_tenant(tenant: Optional[dict], page_settings: Optional[dict
     products = s.get("products_description") or s.get("products", "")
     prices = s.get("prices", {})
     faq = s.get("faq", [])
+    website = s.get("website") or s.get("website_url")
+    contact_phone = (
+        (tenant or {}).get("whatsapp")
+        or s.get("whatsapp_number")
+        or s.get("contact_phone")
+    )
 
     # Construir prompt base
     base = ZIA_SYSTEM_PROMPT.format(brand=brand)
@@ -2366,6 +2375,10 @@ def build_system_for_tenant(tenant: Optional[dict], page_settings: Optional[dict
         extras.append(f"Políticas: {policies}.")
     if hours:
         extras.append(f"Horarios: {hours}.")
+    if website:
+        extras.append(f"Sitio web confirmado: {website}.")
+    if contact_phone:
+        extras.append(f"Teléfono/WhatsApp de contacto confirmado: {contact_phone}.")
     if products:
         extras.append(f"Oferta/servicios: {products}.")
     if prices and isinstance(prices, dict):

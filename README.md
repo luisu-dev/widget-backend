@@ -85,7 +85,7 @@ A typical request flow for a web chat is as follows:
 
     # OpenAI
     OPENAI_API_KEY="your-openai-api-key"
-    OPENAI_MODEL="gpt-4o-mini"
+    OPENAI_MODEL="gpt-6-luna"
 
     # Meta (Facebook/Instagram)
     META_VERIFY_TOKEN="your-meta-webhook-verify-token"
