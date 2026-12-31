@@ -44,10 +44,10 @@ interface GoogleCalendarItem {
 }
 
 export default function Integrations({ token, onConnectionChange, planKey = 'starter_web', onboardingEcommerce = false }: IntegrationsProps) {
-  const canUseEcommerce = onboardingEcommerce || planKey === 'ecommerce';
+  const canUseEcommerce = planKey === 'ecommerce';
   const maxCatalogProducts = planKey === 'ecommerce' ? 100 : 20;
   const { t } = useTranslation();
-  const [activeSection, setActiveSection] = useState<string | null>(onboardingEcommerce ? 'ecommerce' : null);
+  const [activeSection, setActiveSection] = useState<string | null>(null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [connectedPagesCount, setConnectedPagesCount] = useState(0);
@@ -1346,7 +1346,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
             <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
               E-commerce
             </h3>
-            <span className="text-xs text-gray-400">{t('integrations.ecommerce_subtitle')}</span>
+            <span className="text-xs text-gray-400">{canUseEcommerce ? 'Stripe · Mercado Libre · Shopify · Catálogo' : 'Stripe · Catálogo'}</span>
           </div>
           <div className="flex items-center space-x-3">
             <svg

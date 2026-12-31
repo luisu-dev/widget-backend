@@ -11,7 +11,6 @@ type OnboardingData = {
   contact_email: string
   contact_phone: string
   notification_phone: string
-  whatsapp_business_phone: string
   website_type: 'existing' | 'build_with_acidia' | 'later'
   website_url: string
 }
@@ -22,7 +21,6 @@ const initialData: OnboardingData = {
   contact_email: '',
   contact_phone: '',
   notification_phone: '',
-  whatsapp_business_phone: '',
   website_type: 'later',
   website_url: '',
 }
@@ -33,12 +31,12 @@ export default function Onboarding() {
   const [step, setStep] = useState(0)
   const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce' | 'founders'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
+  const [openIntegration, setOpenIntegration] = useState<string | null>(null)
   const [tenantSlug, setTenantSlug] = useState('')
   const [googleLoading, setGoogleLoading] = useState(false)
   const [stripeLoading, setStripeLoading] = useState(false)
   const [connectionError, setConnectionError] = useState('')
   const [useContactForNotifications, setUseContactForNotifications] = useState(false)
-  const [useContactForWhatsapp, setUseContactForWhatsapp] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -50,12 +48,12 @@ export default function Onboarding() {
         const profile = await response.json()
         if (!response.ok) throw new Error('No se pudo cargar tu cuenta.')
         if (profile.onboarding_complete || profile.is_acidia_admin || profile.user?.role === 'admin') { navigate('/dashboard', { replace: true }); return }
-        const saved = profile.onboarding || {}
+        const saved = { ...(profile.onboarding || {}) }
+        delete saved.whatsapp_business_phone
         setTenantSlug(profile.tenant?.slug || profile.tenant_slug || '')
         setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : profile.plan === 'founders' ? 'founders' : 'starter_web')
         setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
         setUseContactForNotifications(Boolean(saved.contact_phone && saved.notification_phone === saved.contact_phone))
-        setUseContactForWhatsapp(Boolean(saved.contact_phone && saved.whatsapp_business_phone === saved.contact_phone))
         setStep(Number(profile.onboarding_step || 0))
       })
       .catch(err => setError(err.message || 'Ocurrió un error.'))
@@ -94,21 +92,14 @@ export default function Onboarding() {
       ...prev,
       [key]: value,
       ...(key === 'contact_phone' && useContactForNotifications ? { notification_phone: value } : {}),
-      ...(key === 'contact_phone' && useContactForWhatsapp ? { whatsapp_business_phone: value } : {}),
     }))
   }
 
-  const toggleContactNumber = (kind: 'notifications' | 'whatsapp') => {
+  const toggleContactNumber = () => {
     setError('')
-    if (kind === 'notifications') {
-      const next = !useContactForNotifications
-      setUseContactForNotifications(next)
-      setData(prev => ({ ...prev, notification_phone: next ? prev.contact_phone : '' }))
-      return
-    }
-    const next = !useContactForWhatsapp
-    setUseContactForWhatsapp(next)
-    setData(prev => ({ ...prev, whatsapp_business_phone: next ? prev.contact_phone : '' }))
+    const next = !useContactForNotifications
+    setUseContactForNotifications(next)
+    setData(prev => ({ ...prev, notification_phone: next ? prev.contact_phone : '' }))
   }
 
   const connectGoogleCalendar = async () => {
@@ -164,45 +155,41 @@ export default function Onboarding() {
             <div className="md-field"><label>Correo de contacto</label><input type="email" value={data.contact_email} onChange={e => update('contact_email', e.target.value)} placeholder="contacto@empresa.com" /></div>
             <div className="md-field"><label>Teléfono de contacto</label><input type="tel" value={data.contact_phone} onChange={e => update('contact_phone', e.target.value)} placeholder="+52..." /></div>
             <div className="md-field"><label htmlFor="notification-phone">Número para notificaciones</label><input id="notification-phone" type="tel" value={data.notification_phone} onChange={e => update('notification_phone', e.target.value)} disabled={useContactForNotifications} placeholder={useContactForNotifications ? 'Se usará el teléfono de contacto' : '+52...'} /></div>
-            <button type="button" role="switch" aria-checked={useContactForNotifications} onClick={() => toggleContactNumber('notifications')} className="flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left" style={{ borderColor: 'var(--md-outline-variant)', color: 'var(--md-on-surface)' }}>
+            <button type="button" role="switch" aria-checked={useContactForNotifications} onClick={toggleContactNumber} className="flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left" style={{ borderColor: 'var(--md-outline-variant)', color: 'var(--md-on-surface)' }}>
               <span><span className="block text-sm font-medium">Usar el teléfono de contacto para notificaciones</span><span className="mt-1 block text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>El número se actualizará junto con el teléfono de contacto.</span></span>
               <span className="ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition-colors" style={{ background: useContactForNotifications ? 'var(--md-primary)' : 'var(--md-outline-variant)' }}><span className={'h-4 w-4 rounded-full bg-white transition-transform ' + (useContactForNotifications ? 'translate-x-5' : 'translate-x-0')} /></span>
-            </button>
-            <div className="md-field"><label htmlFor="whatsapp-business-phone">Número de WhatsApp Business</label><input id="whatsapp-business-phone" type="tel" value={data.whatsapp_business_phone} onChange={e => update('whatsapp_business_phone', e.target.value)} disabled={useContactForWhatsapp} placeholder={useContactForWhatsapp ? 'Se usará el teléfono de contacto' : '+52...'} /></div>
-            <button type="button" role="switch" aria-checked={useContactForWhatsapp} onClick={() => toggleContactNumber('whatsapp')} className="flex w-full items-center justify-between rounded-xl border px-4 py-3 text-left" style={{ borderColor: 'var(--md-outline-variant)', color: 'var(--md-on-surface)' }}>
-              <span><span className="block text-sm font-medium">Usar el teléfono de contacto para WhatsApp Business</span><span className="mt-1 block text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>El número se actualizará junto con el teléfono de contacto.</span></span>
-              <span className="ml-4 inline-flex h-6 w-11 shrink-0 items-center rounded-full p-1 transition-colors" style={{ background: useContactForWhatsapp ? 'var(--md-primary)' : 'var(--md-outline-variant)' }}><span className={'h-4 w-4 rounded-full bg-white transition-transform ' + (useContactForWhatsapp ? 'translate-x-5' : 'translate-x-0')} /></span>
             </button>
           </>}
 
           {step === 1 && <div className="space-y-4">
             <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta tus cuentas ahora. Cada conexión es opcional y puedes configurarla después desde Acid Dash.</p>
             <div className="space-y-3">
-              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
-                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Google Calendar</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Agenda citas y recibe notificaciones.</p></div>
-                <button type="button" onClick={connectGoogleCalendar} disabled={googleLoading} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{googleLoading ? 'Conectando…' : 'Conectar Google Calendar'}</button>
-              </section>
-              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
-                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Stripe</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta la cuenta de pagos de tu negocio.</p></div>
-                <button type="button" onClick={connectStripe} disabled={stripeLoading || !tenantSlug} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{stripeLoading ? 'Abriendo Stripe…' : 'Conectar Stripe'}</button>
-              </section>
-              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
-                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Facebook e Instagram</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta mensajes y comentarios de Meta.</p></div>
-                <FacebookConnect token={token} onConnectionChange={() => undefined} />
-              </section>
-              <section className="rounded-xl border p-4" style={{ borderColor: 'var(--md-outline-variant)' }}>
-                <WhatsAppCloudConnect token={token} onConnectionChange={() => undefined} />
-              </section>
+              {[
+                { key: 'calendar', name: 'Google Calendar', description: 'Agenda citas y recibe notificaciones.' },
+                { key: 'stripe', name: 'Stripe', description: 'Conecta la cuenta de pagos de tu negocio.' },
+                { key: 'meta', name: 'Facebook e Instagram', description: 'Conecta mensajes y comentarios de Meta.' },
+                { key: 'whatsapp', name: 'WhatsApp Business', description: 'Selecciona y autoriza tu número durante el flujo seguro de Meta.' },
+              ].map(item => {
+                const expanded = openIntegration === item.key
+                return <section key={item.key} className="overflow-hidden rounded-xl border" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                  <button type="button" aria-expanded={expanded} onClick={() => setOpenIntegration(expanded ? null : item.key)} className="flex w-full items-center justify-between gap-4 p-4 text-left">
+                    <span><span className="block font-semibold" style={{ color: 'var(--md-on-surface)' }}>{item.name}</span><span className="mt-1 block text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>{item.description}</span></span>
+                    <span className="shrink-0 text-xl" style={{ color: 'var(--md-primary)' }}>{expanded ? '−' : '+'}</span>
+                  </button>
+                  {expanded && <div className="border-t p-4" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                    {item.key === 'calendar' && <button type="button" onClick={connectGoogleCalendar} disabled={googleLoading} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{googleLoading ? 'Conectando…' : 'Conectar Google Calendar'}</button>}
+                    {item.key === 'stripe' && <button type="button" onClick={connectStripe} disabled={stripeLoading || !tenantSlug} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{stripeLoading ? 'Abriendo Stripe…' : 'Conectar Stripe'}</button>}
+                    {item.key === 'meta' && <FacebookConnect token={token} onConnectionChange={() => undefined} />}
+                    {item.key === 'whatsapp' && <WhatsAppCloudConnect token={token} onConnectionChange={() => undefined} />}
+                  </div>}
+                </section>
+              })}
             </div>
+            <Integrations token={token} onConnectionChange={() => undefined} planKey={planKey} onboardingEcommerce />
             {connectionError && <p className="text-sm" style={{ color: 'var(--md-error)' }}>{connectionError}</p>}
           </div>}
 
           {step === 2 && <>
-            <div className="space-y-3">
-              <h2 className="text-lg font-semibold" style={{ color: 'var(--md-on-surface)' }}>Conecta tu tienda y catálogo</h2>
-              <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta Stripe o Shopify para que el asistente pueda consultar los productos de tu negocio. Puedes hacerlo después si prefieres.</p>
-              <Integrations token={token} onConnectionChange={() => undefined} planKey={planKey} onboardingEcommerce />
-            </div>
             <div className="space-y-3">
               <h2 className="text-lg font-semibold" style={{ color: 'var(--md-on-surface)' }}>Tu sitio web</h2>
               {([

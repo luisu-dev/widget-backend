@@ -1,4 +1,5 @@
 import os, uuid, time, asyncio, json, logging, re, secrets, hashlib, base64
+from html import escape as html_escape
 from collections import OrderedDict
 from typing import Optional, Dict, Any, List
 from datetime import datetime, timedelta, timezone
@@ -1792,7 +1793,6 @@ class OnboardingUpdateIn(BaseModel):
     contact_email: Optional[str] = Field(default=None, max_length=254)
     contact_phone: Optional[str] = Field(default=None, max_length=40)
     notification_phone: Optional[str] = Field(default=None, max_length=40)
-    whatsapp_business_phone: Optional[str] = Field(default=None, max_length=40)
     website_type: Optional[str] = None
     website_url: Optional[str] = Field(default=None, max_length=500)
     completed: bool = False
@@ -4478,6 +4478,7 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
         raise HTTPException(404, "Tenant no encontrado")
     settings = (tenant.get("settings") or {}).copy()
     onboarding = (settings.get("onboarding") or {}).copy()
+    onboarding.pop("whatsapp_business_phone", None)
     updates = body.model_dump(exclude_unset=True)
     completed = bool(updates.pop("completed", False))
     step = updates.pop("step", None)
@@ -4502,8 +4503,6 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
         settings["contact_phone"] = onboarding["contact_phone"]
     if onboarding.get("notification_phone"):
         settings["orders_notify_phone"] = onboarding["notification_phone"]
-    if onboarding.get("whatsapp_business_phone"):
-        settings["whatsapp_number"] = onboarding["whatsapp_business_phone"]
     if website_type == "existing" and onboarding.get("website_url"):
         settings["website"] = onboarding["website_url"]
     if completed:
@@ -4548,6 +4547,52 @@ async def save_onboarding(body: OnboardingUpdateIn, current=Depends(require_user
             subject="Recibimos tu solicitud de sitio web - AcidIA",
             body=f"Hola, recibimos tu solicitud para desarrollar el sitio web de {onboarding.get('business_name') or tenant.get('name')}. El equipo de AcidIA se pondrá en contacto contigo para coordinar los siguientes pasos.",
         )
+    if completed:
+        customer_email = str(current.get("email") or "").strip()
+        business_name = html_escape(str(onboarding.get("business_name") or tenant.get("name") or "tu negocio"))
+        customer_email_html = html_escape(customer_email)
+        plan = get_plan_definition(settings.get("plan_key"))
+        plan_name = html_escape(str(plan.get("name") if plan else settings.get("plan_key") or "Starter Web"))
+        completion_status_changed = False
+
+        if customer_email and not settings.get("onboarding_welcome_email_sent"):
+            welcome_sent = await send_email_notification(
+                to_email=customer_email,
+                subject="¡Bienvenido a AcidIA! Tu espacio ya está listo",
+                body=(
+                    f"<h1>¡Bienvenido a AcidIA, {business_name}!</h1>"
+                    "<p>Terminaste la configuración inicial y tu espacio ya está listo para usar.</p>"
+                    f"<p>Entra a <a href=\"{html_escape(SITE_URL.rstrip('/'))}/dashboard\">Acid Dash</a> para continuar configurando tu asistente e integraciones.</p>"
+                    "<p>Gracias por confiar en AcidIA.</p>"
+                ),
+            )
+            if welcome_sent:
+                settings["onboarding_welcome_email_sent"] = True
+                completion_status_changed = True
+
+        if ADMIN_EMAIL and not settings.get("onboarding_admin_completion_email_sent"):
+            admin_sent = await send_email_notification(
+                to_email=ADMIN_EMAIL,
+                subject=f"Setup completado: {business_name}",
+                body=(
+                    "<h1>Un cliente terminó el onboarding</h1>"
+                    f"<p><strong>Negocio:</strong> {business_name}</p>"
+                    f"<p><strong>Tenant:</strong> {html_escape(str(current['tenant_slug']))}</p>"
+                    f"<p><strong>Cuenta:</strong> {customer_email_html}</p>"
+                    f"<p><strong>Paquete:</strong> {plan_name}</p>"
+                    f"<p><strong>Finalizado:</strong> {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}</p>"
+                ),
+            )
+            if admin_sent:
+                settings["onboarding_admin_completion_email_sent"] = True
+                completion_status_changed = True
+
+        if completion_status_changed:
+            async with db_engine.begin() as conn:
+                await conn.execute(
+                    text("UPDATE tenants SET settings = CAST(:settings AS JSONB), updated_at = NOW() WHERE slug = :slug"),
+                    {"settings": json.dumps(settings), "slug": current["tenant_slug"]},
+                )
     return {
         "ok": True,
         "onboarding_complete": bool(settings.get("onboarding_complete", False)),
@@ -8909,12 +8954,12 @@ def normalize_website_url(raw: Optional[str]) -> Optional[str]:
     return f"https://{website}"
 
 
-async def send_email_notification(to_email: str, subject: str, body: str):
+async def send_email_notification(to_email: str, subject: str, body: str) -> bool:
     """Envía un email de notificación usando Resend"""
     if not RESEND_API_KEY or not RESEND_FROM_EMAIL:
         log.warning(f"[EMAIL] Resend o RESEND_FROM_EMAIL no configurado. Email no enviado a: {to_email}")
         log.info(f"[EMAIL] Subject: {subject}")
-        return
+        return False
 
     try:
         params = {
@@ -8926,10 +8971,12 @@ async def send_email_notification(to_email: str, subject: str, body: str):
 
         response = resend.Emails.send(params)
         log.info(f"[EMAIL] Enviado exitosamente a {to_email} - ID: {response.get('id')}")
+        return bool(response.get("id"))
     except Exception as e:
         log.error(f"[EMAIL] Error enviando a {to_email}: {e}")
         # Nunca registrar el contenido: puede incluir contraseñas temporales o datos personales.
         log.info(f"[EMAIL] Subject: {subject}")
+        return False
 
 
 async def process_new_tenant_from_payment(
