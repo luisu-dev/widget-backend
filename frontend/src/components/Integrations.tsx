@@ -1,12 +1,16 @@
 import { useState, useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import FacebookConnect from './dashboard/FacebookConnect';
+import WhatsAppCloudConnect from './WhatsAppCloudConnect';
 
 import { API_BASE } from '../config'
 
 interface IntegrationsProps {
   token: string;
   onConnectionChange: () => void;
+  planKey?: string;
+  onboardingEcommerce?: boolean;
+  initialSection?: string;
 }
 
 type CalendarFieldKey =
@@ -32,6 +36,8 @@ const CALENDAR_FIELD_OPTIONS: Array<{ key: CalendarFieldKey; labelKey: string }>
   { key: 'time', labelKey: 'integrations.calendar_fields.time' }
 ];
 
+const ecommerceActionButtonClass = 'inline-flex min-h-10 items-center justify-center rounded-lg border border-[#04d9b5]/50 bg-[#04d9b5]/15 px-4 py-2 text-sm font-semibold text-[#04d9b5] transition hover:bg-[#04d9b5]/25 disabled:cursor-not-allowed disabled:opacity-50';
+
 interface GoogleCalendarItem {
   id: string;
   summary: string;
@@ -40,9 +46,11 @@ interface GoogleCalendarItem {
   time_zone?: string;
 }
 
-export default function Integrations({ token, onConnectionChange }: IntegrationsProps) {
+export default function Integrations({ token, onConnectionChange, planKey = 'starter_web', onboardingEcommerce = false, initialSection }: IntegrationsProps) {
+  const canUseEcommerce = planKey === 'ecommerce';
+  const maxCatalogProducts = planKey === 'ecommerce' ? 100 : 20;
   const { t } = useTranslation();
-  const [activeSection, setActiveSection] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<string | null>(initialSection || null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [connectedPagesCount, setConnectedPagesCount] = useState(0);
@@ -89,17 +97,43 @@ export default function Integrations({ token, onConnectionChange }: Integrations
   const [shopifyFeedback, setShopifyFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [shopifyProducts, setShopifyProducts] = useState<any[]>([]);
   const [shopifyProductsLoading, setShopifyProductsLoading] = useState(false);
+  const [shopifyExpanded, setShopifyExpanded] = useState(false);
+  const [mercadoLibreStatus, setMercadoLibreStatus] = useState<any>(null);
+  const [mercadoLibreQuestions, setMercadoLibreQuestions] = useState<any[]>([]);
+  const [mercadoLibreDrafts, setMercadoLibreDrafts] = useState<Record<string, string>>({});
+  const [mercadoLibreLoading, setMercadoLibreLoading] = useState(false);
+  const [mercadoLibreFeedback, setMercadoLibreFeedback] = useState<string | null>(null);
 
   // Tenants/brands for multi-brand integrations
   const [tenants, setTenants] = useState<any[]>([]);
 
+  // Stripe-managed catalog
+  const [catalogSource, setCatalogSource] = useState<'stripe' | 'shopify'>('stripe');
+  const [catalogAvailability, setCatalogAvailability] = useState({ stripe_available: false, shopify_available: false });
+  const [stripeProducts, setStripeProducts] = useState<any[]>([]);
+  const [stripeProductsLoading, setStripeProductsLoading] = useState(false);
+  const [catalogSaving, setCatalogSaving] = useState(false);
+  const [catalogFeedback, setCatalogFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [editingCatalogProduct, setEditingCatalogProduct] = useState<string | null>(null);
+  const [showCatalogForm, setShowCatalogForm] = useState(false);
+  const emptyCatalogProductForm = { name: '', description: '', amount: '', currency: 'mxn', image: '', appointmentEnabled: false, appointmentType: '', appointmentDurationMinutes: '30', appointmentCollectFields: ['name', 'email'] as string[] };
+  const [catalogProductForm, setCatalogProductForm] = useState(emptyCatalogProductForm);
+
+
   useEffect(() => {
-    fetchWhatsAppStatus();
     fetchTenants();
-    fetchConnectedPagesCount();
-    fetchGoogleCalendarSettings();
-    fetchShopifyStatus();
+    if (!onboardingEcommerce) {
+      fetchWhatsAppStatus();
+      fetchConnectedPagesCount();
+      fetchGoogleCalendarSettings();
+    }
+    if (canUseEcommerce) fetchShopifyStatus();
+    fetchCatalogSource();
   }, []);
+
+  useEffect(() => {
+    if (canUseEcommerce && !onboardingEcommerce) fetchMercadoLibreStatus();
+  }, [canUseEcommerce]);
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -126,12 +160,31 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const mlConnected = params.get('mercadolibre_connected') === 'true';
+    const mlError = params.get('mercadolibre_error');
+    if (mlConnected || mlError) {
+      if (mlConnected) {
+        setMercadoLibreFeedback('Mercado Libre quedó conectado.');
+        fetchMercadoLibreStatus();
+      } else {
+        setMercadoLibreFeedback('No se pudo completar la autorización de Mercado Libre.');
+      }
+      params.delete('mercadolibre_connected');
+      params.delete('mercadolibre_error');
+      const nextQuery = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
     const shopifyConnected = params.get('shopify_connected') === 'true';
     const shopName = params.get('shop');
 
     if (!shopifyConnected) return;
 
     fetchShopifyStatus();
+    fetchCatalogSource();
     setShopifyFeedback({ type: 'success', text: t('integrations.shopify_connected_success', { shop: shopName ? ` "${shopName}"` : '' }) });
 
     params.delete('shopify_connected');
@@ -159,6 +212,85 @@ export default function Integrations({ token, onConnectionChange }: Integrations
     onConnectionChange();
   };
 
+  const fetchMercadoLibreStatus = async () => {
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/status`, { headers: { Authorization: `Bearer ${token}` } });
+      if (response.ok) setMercadoLibreStatus(await response.json());
+    } catch (error) {
+      console.error('Error fetching Mercado Libre status:', error);
+    }
+  };
+
+  const connectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/connect`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo iniciar la conexión.');
+      window.location.href = result.auth_url;
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo conectar Mercado Libre.');
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const disconnectMercadoLibre = async () => {
+    setMercadoLibreLoading(true);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/disconnect`, { method: 'POST', headers: { Authorization: `Bearer ${token}` } });
+      if (!response.ok) throw new Error('No se pudo desconectar Mercado Libre.');
+      setMercadoLibreStatus({ connected: false });
+      setMercadoLibreQuestions([]);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo desconectar Mercado Libre.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const fetchMercadoLibreQuestions = async () => {
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/questions`, { headers: { Authorization: `Bearer ${token}` } });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudieron cargar las preguntas.');
+      setMercadoLibreQuestions(result.questions || []);
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudieron cargar las preguntas.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+  const requestMercadoLibreApproval = async (question: any) => {
+    const draft = (mercadoLibreDrafts[String(question.id)] || '').trim();
+    setMercadoLibreLoading(true);
+    setMercadoLibreFeedback(null);
+    try {
+      const response = await fetch(`${API_BASE}/v1/admin/mercadolibre/draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          question_id: Number(question.id),
+          question_text: question.text,
+          item_title: question.item_title || question.item?.title || '',
+          draft_text: draft || undefined
+        })
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result?.detail || 'No se pudo enviar la propuesta a WhatsApp.');
+      setMercadoLibreFeedback(`Propuesta enviada a ${result.sent_to}. Responde APROBAR ${result.pending_answer_id} o RECHAZAR ${result.pending_answer_id} desde el número autorizado.`);
+      setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: result.draft_text || '' }));
+    } catch (error: any) {
+      setMercadoLibreFeedback(error.message || 'No se pudo solicitar la aprobación.');
+    } finally {
+      setMercadoLibreLoading(false);
+    }
+  };
+
+
   const fetchTenants = async () => {
     try {
       const res = await fetch(`${API_BASE}/auth/tenants`, {
@@ -166,8 +298,17 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       });
       if (res.ok) {
         const data = await res.json();
-        setTenants(data.tenants || []);
+        const ownedTenants = data.tenants || [];
+        if (ownedTenants.length) {
+          setTenants(ownedTenants);
+          return;
+        }
       }
+      const profileResponse = await fetch(`${API_BASE}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+      if (!profileResponse.ok) return;
+      const profile = await profileResponse.json();
+      const tenant = profile.tenant;
+      if (tenant?.slug) setTenants([{ slug: tenant.slug, name: tenant.name || tenant.slug, stripe_acct: tenant.stripe_acct || null }]);
     } catch (error) {
       console.error('Error fetching tenants:', error);
     }
@@ -189,16 +330,19 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
   const fetchShopifyStatus = async () => {
     try {
-      const res = await fetch(`${API_BASE}/v1/admin/tenant/settings`, {
+      const res = await fetch(`${API_BASE}/v1/admin/shopify/status`, {
         headers: { Authorization: `Bearer ${token}` }
       });
       if (res.ok) {
         const data = await res.json();
-        const settings = data.settings || {};
-        if (settings.shopify_domain && (settings.shopify_storefront_token || settings.shopify_admin_token)) {
-          setShopifyStatus({ connected: true, domain: settings.shopify_domain, shopName: settings.shopify_shop_name });
-        } else {
-          setShopifyStatus({ connected: false });
+        setShopifyStatus({
+          connected: Boolean(data.connected),
+          domain: data.domain || undefined,
+          shopName: data.shop_name || undefined,
+        });
+        if (onboardingEcommerce && data.connected) {
+          setShopifyExpanded(true);
+          void handleShopifyPreview();
         }
       }
     } catch (error) {
@@ -248,6 +392,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       if (!res.ok) throw new Error(data.detail || 'Error al conectar con Shopify');
       setShopifyFeedback({ type: 'success', text: data.message });
       setShopifyStatus({ connected: true, shopName: data.shop_name, domain: data.domain });
+      fetchCatalogSource();
       setShopifyForm({ domain: '', adminToken: '', storefrontToken: '', storeUrl: '', tokenType: 'admin' });
       onConnectionChange();
     } catch (err: any) {
@@ -267,6 +412,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       });
       setShopifyStatus({ connected: false });
       setShopifyProducts([]);
+      fetchCatalogSource();
       setShopifyFeedback({ type: 'success', text: 'Shopify desconectado.' });
       onConnectionChange();
     } catch {
@@ -290,6 +436,132 @@ export default function Integrations({ token, onConnectionChange }: Integrations
       setShopifyFeedback({ type: 'error', text: err.message });
     } finally {
       setShopifyProductsLoading(false);
+    }
+  };
+
+
+  const fetchCatalogSource = async () => {
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/source`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cargar la fuente del catálogo');
+      setCatalogAvailability({ stripe_available: Boolean(data.stripe_available), shopify_available: Boolean(data.shopify_available) });
+      setCatalogSource(data.source === 'shopify' ? 'shopify' : 'stripe');
+      if (data.stripe_available) fetchStripeCatalog();
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    }
+  };
+
+  const fetchStripeCatalog = async () => {
+    setStripeProductsLoading(true);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/products`, { headers: { Authorization: `Bearer ${token}` } });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cargar el catálogo de Stripe');
+      setStripeProducts(data.products || []);
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setStripeProductsLoading(false);
+    }
+  };
+
+  const handleCatalogSourceChange = async (source: 'stripe' | 'shopify') => {
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/source`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ source })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo cambiar la fuente');
+      setCatalogSource(source);
+      setCatalogFeedback({ type: 'success', text: t('integrations.catalog_source_saved') });
+      onConnectionChange();
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
+    }
+  };
+
+  const resetCatalogForm = () => {
+    setCatalogProductForm(emptyCatalogProductForm);
+    setEditingCatalogProduct(null);
+    setShowCatalogForm(false);
+  };
+
+  const startEditCatalogProduct = (product: any) => {
+    setCatalogProductForm({
+      name: product.name || '',
+      description: product.description || '',
+      amount: product.amount == null ? '' : String(product.amount),
+      currency: (product.currency || 'MXN').toLowerCase(),
+      image: product.image || '',
+      appointmentEnabled: Boolean(product.appointment?.enabled),
+      appointmentType: product.appointment?.type || '',
+      appointmentDurationMinutes: String(product.appointment?.duration_minutes || 30),
+      appointmentCollectFields: product.appointment?.collect_fields || ['name', 'email']
+    });
+    setEditingCatalogProduct(product.id);
+    setShowCatalogForm(true);
+  };
+
+  const handleSaveCatalogProduct = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const editing = Boolean(editingCatalogProduct);
+      const endpoint = editing
+        ? `${API_BASE}/v1/admin/catalog/products/${encodeURIComponent(editingCatalogProduct!)}`
+        : `${API_BASE}/v1/admin/catalog/products`;
+      const res = await fetch(endpoint, {
+        method: editing ? 'PUT' : 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          ...catalogProductForm,
+          amount: Number(catalogProductForm.amount),
+          appointment: {
+            enabled: catalogProductForm.appointmentEnabled,
+            type: catalogProductForm.appointmentType,
+            duration_minutes: Number(catalogProductForm.appointmentDurationMinutes),
+            collect_fields: catalogProductForm.appointmentCollectFields
+          }
+        })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo guardar el producto');
+      await fetchStripeCatalog();
+      resetCatalogForm();
+      setCatalogFeedback({ type: 'success', text: t(editing ? 'integrations.catalog_product_updated' : 'integrations.catalog_product_created') });
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
+    }
+  };
+
+  const handleArchiveCatalogProduct = async (product: any) => {
+    if (!confirm(t('integrations.catalog_archive_confirm', { name: product.name }))) return;
+    setCatalogSaving(true);
+    setCatalogFeedback(null);
+    try {
+      const res = await fetch(`${API_BASE}/v1/admin/catalog/products/${encodeURIComponent(product.id)}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || 'No se pudo archivar el producto');
+      await fetchStripeCatalog();
+      setCatalogFeedback({ type: 'success', text: t('integrations.catalog_product_archived') });
+    } catch (error: any) {
+      setCatalogFeedback({ type: 'error', text: error.message });
+    } finally {
+      setCatalogSaving(false);
     }
   };
 
@@ -537,13 +809,14 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
   return (
     <div className="space-y-6">
-      <div>
+      {!onboardingEcommerce && <div>
         <h2 className="text-2xl font-bold text-white mb-2">{t('integrations.title')}</h2>
         <p className="text-gray-400">
           {t('integrations.subtitle')}
         </p>
-      </div>
+      </div>}
 
+      {!onboardingEcommerce && <>
       {/* Redes Sociales */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
         <button
@@ -613,6 +886,9 @@ export default function Integrations({ token, onConnectionChange }: Integrations
 
         {activeSection === 'whatsapp' && (
           <div className="px-6 py-4 border-t border-white/10 bg-black/20 space-y-4">
+            <WhatsAppCloudConnect token={token} onConnectionChange={handleConnectionChange} />
+            <div className="border-t border-white/10 pt-4">
+              <div className="mb-3 text-xs font-semibold uppercase tracking-wide text-gray-500">Proveedor alternativo: Twilio</div>
             {whatsappStatus?.configured ? (
               <div className="space-y-3">
                 <div className="flex items-center gap-2">
@@ -845,6 +1121,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                 </div>
               </div>
             )}
+            </div>
           </div>
         )}
       </div>
@@ -1074,6 +1351,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
           </div>
         )}
       </div>
+      </>}
 
       {/* E-commerce */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
@@ -1085,7 +1363,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
             <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
               E-commerce
             </h3>
-            <span className="text-xs text-gray-400">{t('integrations.ecommerce_subtitle')}</span>
+            <span className="text-xs text-gray-400">{canUseEcommerce ? 'Stripe · Mercado Libre · Shopify · Catálogo' : 'Stripe · Catálogo'}</span>
           </div>
           <div className="flex items-center space-x-3">
             <svg
@@ -1127,10 +1405,16 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                           <>
                             <span className="text-xs text-green-400">{t('integrations.connected')}</span>
                             <button
-                              onClick={() => window.open(`${API_BASE}/v1/admin/stripe/dashboard?tenant_slug=${tenant.slug}&token=${token}`, '_blank')}
-                              className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                              onClick={() => document.getElementById('stripe-product-catalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                              className={ecommerceActionButtonClass}
                             >
-                              Dashboard
+                              Administrar productos
+                            </button>
+                            <button
+                              onClick={() => window.open(`${API_BASE}/v1/admin/stripe/dashboard?tenant_slug=${tenant.slug}&token=${token}`, '_blank')}
+                              className={ecommerceActionButtonClass}
+                            >
+                              Dashboard Stripe
                             </button>
                           </>
                         ) : (
@@ -1139,7 +1423,7 @@ export default function Integrations({ token, onConnectionChange }: Integrations
                               // Redirigir con token en la URL ya que es una redirección de Stripe
                               window.location.href = `${API_BASE}/v1/admin/stripe/onboard?tenant_slug=${tenant.slug}&token=${token}`;
                             }}
-                            className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                            className={ecommerceActionButtonClass}
                           >
                             {t('integrations.connect')}
                           </button>
@@ -1158,85 +1442,304 @@ export default function Integrations({ token, onConnectionChange }: Integrations
             <div className="border-t border-white/10"></div>
 
             {/* Mercado Libre */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="text-sm font-medium text-white">Mercado Libre</h4>
-                <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
+            {canUseEcommerce && (onboardingEcommerce ? <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+              <div>
+                <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
+                <p className="mt-1 text-xs text-gray-400">La conexión con Mercado Libre estará disponible próximamente.</p>
               </div>
-              <p className="text-xs text-gray-400">
-                {t('integrations.mercado_desc')}
-              </p>
-            </div>
-
-            <div className="border-t border-white/10"></div>
-
-            {/* Shopify */}
-            <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <h4 className="text-sm font-medium text-white">Shopify</h4>
-                <span className="px-2 py-1 rounded text-xs bg-yellow-500/20 text-yellow-300">{t('integrations.coming_soon')}</span>
+              <button type="button" disabled className="cursor-not-allowed rounded-lg border border-white/10 bg-white/5 px-4 py-2 text-xs text-gray-500">Próximamente</button>
+            </div> : <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
+                  <p className="text-xs text-gray-400 mt-1">Conecta tu cuenta, prepara respuestas y apruébalas desde el WhatsApp de notificaciones antes de publicarlas.</p>
+                </div>
+                <span className={`text-xs ${mercadoLibreStatus?.connected ? 'text-green-400' : 'text-gray-500'}`}>{mercadoLibreStatus?.connected ? `Conectado · ${mercadoLibreStatus.nickname || 'Cuenta vinculada'}` : 'Sin conectar'}</span>
               </div>
-              <p className="text-xs text-gray-400">
-                {t('integrations.shopify_desc')}
-              </p>
-            </div>
-
-            <div className="border-t border-white/10"></div>
-
-            {/* Catálogo - Multi-brand */}
-            <div className="space-y-3">
-              <h4 className="text-sm font-medium text-white">{t('integrations.product_catalog')}</h4>
-              <p className="text-xs text-gray-400 mb-3">
-                {t('integrations.catalog_desc')}
-              </p>
-
-              {/* Lista de marcas con catálogo */}
-              <div className="space-y-3">
-                {tenants.length > 0 ? (
-                  tenants.map((tenant) => (
-                    <div
-                      key={`catalog-${tenant.slug}`}
-                      className="p-3 rounded-lg bg-white/5 border border-white/10 space-y-2"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div className="text-white text-sm font-medium">{tenant.name}</div>
-                        {tenant.catalog_url && (
-                          <span className="text-xs text-green-400">{t('integrations.configured')}</span>
-                        )}
-                      </div>
-                      <input
-                        type="url"
-                        defaultValue={tenant.catalog_url || ''}
-                        placeholder={`https://${tenant.slug}.com/catalog.json`}
-                        className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs placeholder-gray-500 focus:outline-none focus:ring-1 focus:ring-[#04d9b5]"
-                        onBlur={async (e) => {
-                          const url = e.target.value.trim();
-                          if (url) {
-                            // TODO: Implementar guardado del catalog_url
-                            console.log(`Guardar catálogo para ${tenant.slug}:`, url);
-                          }
-                        }}
-                      />
+              {mercadoLibreFeedback && <p className="text-xs text-[#04d9b5]">{mercadoLibreFeedback}</p>}
+              {!mercadoLibreStatus?.connected ? (
+                <button onClick={connectMercadoLibre} disabled={mercadoLibreLoading} className={ecommerceActionButtonClass}>{mercadoLibreLoading ? 'Conectando...' : 'Conectar Mercado Libre'}</button>
+              ) : (
+                <div className="space-y-3">
+                  <div className="flex gap-2">
+                    <button onClick={fetchMercadoLibreQuestions} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg bg-white/10 border border-white/15 text-white text-xs disabled:opacity-50">{mercadoLibreLoading ? 'Cargando...' : 'Consultar preguntas pendientes'}</button>
+                    <button onClick={disconnectMercadoLibre} disabled={mercadoLibreLoading} className="px-3 py-2 rounded-lg border border-red-400/30 text-red-300 text-xs disabled:opacity-50">Desconectar</button>
+                  </div>
+                  {mercadoLibreQuestions.map((question: any) => (
+                    <div key={question.id} className="rounded-lg border border-white/10 p-3 space-y-2">
+                      <p className="text-xs text-gray-300">{question.text}</p>
+                      <textarea rows={2} value={mercadoLibreDrafts[String(question.id)] || ''} onChange={e => setMercadoLibreDrafts(prev => ({ ...prev, [String(question.id)]: e.target.value }))} placeholder="Escribe una respuesta..." className="w-full px-3 py-2 rounded-lg bg-black/20 border border-white/10 text-white text-xs" />
+                      <button onClick={() => requestMercadoLibreApproval(question)} disabled={mercadoLibreLoading || !(mercadoLibreDrafts[String(question.id)] || '').trim()} className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40">Enviar a WhatsApp para aprobar</button>
                     </div>
-                  ))
-                ) : (
-                  <div className="text-xs text-gray-500 text-center py-2">
-                    {t('integrations.no_brands')}
+                  ))}
+                  {mercadoLibreQuestions.length === 0 && <p className="text-xs text-gray-500">No hay preguntas cargadas. Consulta para revisar las pendientes.</p>}
+                </div>
+              )}
+            </div>)}
+
+            {canUseEcommerce && <div className="border-t border-white/10"></div>}
+
+
+            {/* Catálogo de productos: Stripe o Shopify */}
+            <div id="stripe-product-catalog" className="space-y-4">
+              <div>
+                <h4 className="text-sm font-medium text-white">{t('integrations.product_catalog')}</h4>
+                <p className="text-xs text-gray-400 mt-1">{t('integrations.catalog_desc')}</p>
+              </div>
+
+              {catalogFeedback && (
+                <div className={`p-3 rounded-lg text-xs ${catalogFeedback.type === 'success' ? 'bg-green-500/10 border border-green-500/30 text-green-300' : 'bg-red-500/10 border border-red-500/30 text-red-300'}`}>
+                  {catalogFeedback.text}
+                </div>
+              )}
+
+              {canUseEcommerce && catalogAvailability.stripe_available && catalogAvailability.shopify_available ? (
+                <label className="block space-y-2">
+                  <span className="text-xs text-gray-300">{t('integrations.catalog_source')}</span>
+                  <select
+                    value={catalogSource}
+                    onChange={(e) => handleCatalogSourceChange(e.target.value as 'stripe' | 'shopify')}
+                    disabled={catalogSaving}
+                    className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-sm focus:outline-none focus:ring-1 focus:ring-[#04d9b5]"
+                  >
+                    <option value="stripe" className="bg-gray-900">Stripe — {t('integrations.internal_catalog')}</option>
+                    <option value="shopify" className="bg-gray-900">Shopify — {t('integrations.shopify_catalog')}</option>
+                  </select>
+                  <span className="text-xs text-gray-500">{t('integrations.catalog_source_hint')}</span>
+                </label>
+              ) : (
+                <p className="text-xs text-gray-400">
+                  {catalogAvailability.stripe_available
+                    ? t('integrations.catalog_using_stripe')
+                    : catalogAvailability.shopify_available
+                      ? t('integrations.catalog_using_shopify')
+                      : t('integrations.catalog_connect_hint')}
+                </p>
+              )}
+
+              {catalogAvailability.stripe_available && (
+                <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <div>
+                      <h5 className="text-sm font-medium text-white">{t('integrations.internal_catalog')}</h5>
+                      <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: maxCatalogProducts })}</p>
+                    </div>
+                    <button
+                      onClick={() => { setCatalogProductForm(emptyCatalogProductForm); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
+                      disabled={stripeProducts.length >= maxCatalogProducts || catalogSaving}
+                      className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40"
+                    >
+                      + {t('integrations.add_product')}
+                    </button>
+                  </div>
+
+                  {showCatalogForm && (
+                    <form onSubmit={handleSaveCatalogProduct} className="space-y-3 rounded-lg border border-white/10 bg-black/20 p-3">
+                      <h6 className="text-xs font-semibold text-white">{t(editingCatalogProduct ? 'integrations.edit_product' : 'integrations.new_product')}</h6>
+                      <input required value={catalogProductForm.name} onChange={(e) => setCatalogProductForm(p => ({ ...p, name: e.target.value }))} placeholder={t('integrations.product_name')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <textarea value={catalogProductForm.description} onChange={(e) => setCatalogProductForm(p => ({ ...p, description: e.target.value }))} placeholder={t('integrations.product_description')} rows={3} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <div className="grid grid-cols-2 gap-2">
+                        <input required type="number" min="0.01" step="0.01" value={catalogProductForm.amount} onChange={(e) => setCatalogProductForm(p => ({ ...p, amount: e.target.value }))} placeholder={t('integrations.product_price')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                        <select value={catalogProductForm.currency} onChange={(e) => setCatalogProductForm(p => ({ ...p, currency: e.target.value }))} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs">
+                          <option value="mxn" className="bg-gray-900">MXN</option>
+                          <option value="usd" className="bg-gray-900">USD</option>
+                          <option value="eur" className="bg-gray-900">EUR</option>
+                        </select>
+                      </div>
+                      <input type="url" value={catalogProductForm.image} onChange={(e) => setCatalogProductForm(p => ({ ...p, image: e.target.value }))} placeholder={t('integrations.product_image_url')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <label className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                        <span>
+                          <span className="block text-sm font-medium text-white">Este producto es una cita</span>
+                          <span className="mt-1 block text-xs text-gray-400">Se solicitará un horario y el pago antes de confirmar en Google Calendar.</span>
+                        </span>
+                        <input type="checkbox" checked={catalogProductForm.appointmentEnabled} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentEnabled: e.target.checked }))} className="h-4 w-4 accent-[#04d9b5]" />
+                      </label>
+                      {catalogProductForm.appointmentEnabled && <div className="space-y-3 rounded-lg border border-[#04d9b5]/20 bg-[#04d9b5]/5 p-3">
+                        <input required value={catalogProductForm.appointmentType} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentType: e.target.value }))} placeholder="Tipo de cita (ej. Consulta inicial)" className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white" />
+                        <label className="block text-xs text-gray-300">Duración
+                          <select value={catalogProductForm.appointmentDurationMinutes} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentDurationMinutes: e.target.value }))} className="mt-1 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white">
+                            {[15, 30, 45, 60, 90, 120].map(minutes => <option key={minutes} value={minutes} className="bg-gray-900">{minutes} minutos</option>)}
+                          </select>
+                        </label>
+                        <fieldset className="space-y-2">
+                          <legend className="text-xs text-gray-300">Datos que pediremos antes del pago</legend>
+                          {CALENDAR_FIELD_OPTIONS.filter(field => !['date', 'time', 'service'].includes(field.key)).map(field => <label key={field.key} className="flex items-center gap-2 text-xs text-gray-300">
+                            <input type="checkbox" checked={field.key === 'name' || catalogProductForm.appointmentCollectFields.includes(field.key)} disabled={field.key === 'name'} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentCollectFields: e.target.checked ? [...p.appointmentCollectFields, field.key] : p.appointmentCollectFields.filter(key => key !== field.key) }))} className="accent-[#04d9b5]" />
+                            {field.key === 'name' ? 'Nombre (requerido)' : t(field.labelKey)}
+                          </label>)}
+                        </fieldset>
+                        <p className="text-xs text-gray-400">Los horarios se consultan según la disponibilidad y zona horaria configuradas en Google Calendar. Stripe debe confirmar el pago para crear la cita.</p>
+                      </div>}
+                      <div className="flex justify-end gap-2">
+                        <button type="button" onClick={resetCatalogForm} className="px-3 py-2 text-xs text-gray-400">{t('integrations.cancel')}</button>
+                        <button type="submit" disabled={catalogSaving} className="px-3 py-2 rounded-lg bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] text-xs disabled:opacity-50">{catalogSaving ? t('integrations.saving') : t('integrations.save_product')}</button>
+                      </div>
+                    </form>
+                  )}
+
+                  {stripeProductsLoading ? (
+                    <p className="text-xs text-gray-500">{t('integrations.loading_catalog')}</p>
+                  ) : stripeProducts.length ? (
+                    <div className="space-y-2">
+                      {stripeProducts.map((product) => (
+                        <div key={product.id} className="flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                          {product.image ? <img src={product.image} alt="" className="h-12 w-12 rounded-md object-cover bg-white/5" /> : <div className="h-12 w-12 rounded-md bg-white/5 flex items-center justify-center text-gray-600 text-xs">—</div>}
+                          <div className="min-w-0 flex-1">
+                            <p className="text-xs font-medium text-white truncate">{product.name}{product.appointment?.enabled ? <span className="ml-2 rounded-full border border-[#04d9b5]/30 bg-[#04d9b5]/10 px-2 py-0.5 text-[10px] text-[#04d9b5]">Cita · {product.appointment.type}</span> : null}</p>
+                            <p className="text-xs text-[#04d9b5] mt-1">{product.price_display}</p>
+                          </div>
+                          <button onClick={() => startEditCatalogProduct(product)} disabled={catalogSaving} className="text-xs text-gray-300 hover:text-white">{t('integrations.edit')}</button>
+                          <button onClick={() => handleArchiveCatalogProduct(product)} disabled={catalogSaving} className="text-xs text-red-400 hover:text-red-300">{t('integrations.archive')}</button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-gray-500">{t('integrations.catalog_empty')}</p>
+                  )}
+                </div>
+              )}
+            </div>
+
+      {/* ── Shopify: solo E-commerce ── */}
+      {canUseEcommerce && <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
+        <button
+          onClick={() => {
+            const nextExpanded = !shopifyExpanded;
+            setShopifyExpanded(nextExpanded);
+            if (nextExpanded && shopifyStatus?.connected) void handleShopifyPreview();
+          }}
+          aria-expanded={shopifyExpanded}
+          className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
+        >
+          <div className="flex items-center space-x-4">
+            <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
+              Shopify
+            </h3>
+            <span className="text-xs text-gray-400">{t('integrations.shopify_subtitle')}</span>
+          </div>
+          <div className="flex items-center space-x-3">
+            {shopifyStatus?.connected
+              ? <span className="text-xs text-green-400">● {t('integrations.connected')}</span>
+              : <span className="text-xs text-gray-500">{t('integrations.not_connected')}</span>}
+            <svg
+              className={`w-4 h-4 text-[#04d9b5] transition-transform ${shopifyExpanded ? 'rotate-180' : ''}`}
+              fill="none" viewBox="0 0 24 24" stroke="currentColor"
+            >
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+            </svg>
+          </div>
+        </button>
+
+        {shopifyExpanded && (
+          <div className="px-6 py-5 border-t border-white/10 bg-black/20 space-y-5">
+
+            {shopifyFeedback && (
+              <div className={`p-3 rounded-lg text-sm ${shopifyFeedback.type === 'success' ? 'bg-green-500/20 border border-green-500/40 text-green-300' : 'bg-red-500/20 border border-red-500/40 text-red-300'}`}>
+                {shopifyFeedback.text}
+              </div>
+            )}
+
+            {shopifyStatus?.connected ? (
+              <div className="space-y-4">
+                <div className="flex items-center justify-between p-4 rounded-xl bg-green-500/10 border border-green-500/20">
+                  <div>
+                    <p className="text-white font-medium text-sm">{shopifyStatus.shopName || shopifyStatus.domain}</p>
+                    <p className="text-gray-400 text-xs mt-0.5">{shopifyStatus.domain}</p>
+                  </div>
+                  <button
+                    onClick={handleShopifyDisconnect}
+                    disabled={shopifyLoading}
+                    className="text-red-400 hover:text-red-300 text-xs disabled:opacity-50"
+                  >
+                    {t('integrations.disconnect')}
+                  </button>
+                </div>
+
+                {shopifyProductsLoading && <p className="text-xs text-gray-400">Cargando catálogo de Shopify…</p>}
+                {shopifyProducts.length > 0 && (
+                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                    {shopifyProducts.map((p, i) => (
+                      <div key={p.id || i} className="flex items-center gap-3 p-2 rounded-lg bg-white/5 border border-white/10">
+                        {p.image && <img src={p.image} alt={p.name} className="w-10 h-10 rounded object-cover flex-shrink-0" />}
+                        <div className="min-w-0">
+                          <p className="text-white text-xs font-medium truncate">{p.name}</p>
+                          <p className="text-[#04d9b5] text-xs">{p.price || '—'}</p>
+                        </div>
+                      </div>
+                    ))}
                   </div>
                 )}
+                {!shopifyProductsLoading && shopifyProducts.length === 0 && <p className="text-xs text-gray-500">No hay productos sincronizados para mostrar.</p>}
               </div>
+            ) : (
+              <div className="space-y-4">
+                <p className="text-gray-400 text-xs">
+                  {t('integrations.shopify_connect_desc')}
+                </p>
 
-              <p className="text-xs text-gray-500">
-                {t('integrations.catalog_help')}{' '}
-                <a href="#" className="text-[#04d9b5] hover:underline">
-                  {t('integrations.contact_support')}
-                </a>
-              </p>
-            </div>
+                {/* Opción principal: OAuth (un clic) */}
+                <form onSubmit={handleShopifyOAuth} className="space-y-3 p-4 rounded-xl bg-[#04d9b5]/5 border border-[#04d9b5]/20">
+                  <p className="text-[#04d9b5] text-xs font-semibold">{t('integrations.recommended_oauth')}</p>
+                  <div>
+                    <input
+                      type="text"
+                      required
+                      placeholder="mi-tienda.myshopify.com"
+                      value={shopifyForm.domain}
+                      onChange={e => setShopifyForm(prev => ({ ...prev, domain: e.target.value }))}
+                      className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#04d9b5]/60"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={shopifyLoading}
+                    className={`${ecommerceActionButtonClass} w-full`}
+                  >
+                    {shopifyLoading ? t('integrations.redirecting') : t('integrations.authorize_shopify')}
+                  </button>
+                  <p className="text-gray-500 text-xs">{t('integrations.shopify_oauth_hint')}</p>
+                </form>
+
+                {/* Opción avanzada: token manual */}
+                <details className="group">
+                  <summary className="text-gray-500 text-xs cursor-pointer hover:text-gray-300">
+                    {t('integrations.advanced_token')}
+                  </summary>
+                  <form onSubmit={handleShopifyConnect} className="space-y-3 mt-3">
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => setShopifyForm(prev => ({ ...prev, tokenType: 'admin' }))}
+                        className={`flex-1 py-1.5 rounded text-xs border ${shopifyForm.tokenType === 'admin' ? 'bg-[#04d9b5]/20 border-[#04d9b5]/50 text-[#04d9b5]' : 'bg-white/5 border-white/10 text-gray-500'}`}>
+                        Admin Token
+                      </button>
+                      <button type="button" onClick={() => setShopifyForm(prev => ({ ...prev, tokenType: 'storefront' }))}
+                        className={`flex-1 py-1.5 rounded text-xs border ${shopifyForm.tokenType === 'storefront' ? 'bg-[#04d9b5]/20 border-[#04d9b5]/50 text-[#04d9b5]' : 'bg-white/5 border-white/10 text-gray-500'}`}>
+                        Storefront Token
+                      </button>
+                    </div>
+                    <input type="password" required
+                      placeholder={shopifyForm.tokenType === 'admin' ? 'shpat_...' : t('integrations.storefront_token_placeholder')}
+                      value={shopifyForm.tokenType === 'admin' ? shopifyForm.adminToken : shopifyForm.storefrontToken}
+                      onChange={e => setShopifyForm(prev => shopifyForm.tokenType === 'admin'
+                        ? { ...prev, adminToken: e.target.value }
+                        : { ...prev, storefrontToken: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#04d9b5]/60"
+                    />
+                    <button type="submit" disabled={shopifyLoading}
+                      className="w-full py-2 rounded-lg bg-white/10 border border-white/20 text-white text-sm hover:bg-white/15 transition disabled:opacity-50">
+                      {shopifyLoading ? t('integrations.saving') : t('integrations.save_token')}
+                    </button>
+                  </form>
+                </details>
+              </div>
+            )}
+          </div>
+        )}
+      </div>}
           </div>
         )}
       </div>
 
+      {!onboardingEcommerce && <>
       {/* Web */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
         <button
@@ -1279,145 +1782,9 @@ export default function Integrations({ token, onConnectionChange }: Integrations
           </div>
         )}
       </div>
+      </>}
 
-      {/* ── Shopify ── */}
-      <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
-        <button
-          onClick={() => toggleSection('shopify')}
-          className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
-        >
-          <div className="flex items-center space-x-4">
-            <h3 className="text-base font-medium text-white group-hover:text-[#04d9b5] transition">
-              Shopify
-            </h3>
-            <span className="text-xs text-gray-400">{t('integrations.shopify_subtitle')}</span>
-          </div>
-          <div className="flex items-center space-x-3">
-            {shopifyStatus?.connected
-              ? <span className="text-xs text-green-400">● {t('integrations.connected')}</span>
-              : <span className="text-xs text-gray-500">{t('integrations.not_connected')}</span>}
-            <svg
-              className={`w-4 h-4 text-[#04d9b5] transition-transform ${activeSection === 'shopify' ? 'rotate-180' : ''}`}
-              fill="none" viewBox="0 0 24 24" stroke="currentColor"
-            >
-              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-            </svg>
-          </div>
-        </button>
 
-        {activeSection === 'shopify' && (
-          <div className="px-6 py-5 border-t border-white/10 bg-black/20 space-y-5">
-
-            {shopifyFeedback && (
-              <div className={`p-3 rounded-lg text-sm ${shopifyFeedback.type === 'success' ? 'bg-green-500/20 border border-green-500/40 text-green-300' : 'bg-red-500/20 border border-red-500/40 text-red-300'}`}>
-                {shopifyFeedback.text}
-              </div>
-            )}
-
-            {shopifyStatus?.connected ? (
-              <div className="space-y-4">
-                <div className="flex items-center justify-between p-4 rounded-xl bg-green-500/10 border border-green-500/20">
-                  <div>
-                    <p className="text-white font-medium text-sm">{shopifyStatus.shopName || shopifyStatus.domain}</p>
-                    <p className="text-gray-400 text-xs mt-0.5">{shopifyStatus.domain}</p>
-                  </div>
-                  <button
-                    onClick={handleShopifyDisconnect}
-                    disabled={shopifyLoading}
-                    className="text-red-400 hover:text-red-300 text-xs disabled:opacity-50"
-                  >
-                    {t('integrations.disconnect')}
-                  </button>
-                </div>
-
-                <div>
-                  <button
-                    onClick={handleShopifyPreview}
-                    disabled={shopifyProductsLoading}
-                    className="px-4 py-2 rounded-lg bg-white/10 border border-white/20 text-white text-sm hover:bg-white/15 transition disabled:opacity-50"
-                  >
-                    {shopifyProductsLoading ? t('facebook.loading') : t('integrations.view_synced_products')}
-                  </button>
-                </div>
-
-                {shopifyProducts.length > 0 && (
-                  <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
-                    {shopifyProducts.map((p, i) => (
-                      <div key={p.id || i} className="flex items-center gap-3 p-2 rounded-lg bg-white/5 border border-white/10">
-                        {p.image && <img src={p.image} alt={p.name} className="w-10 h-10 rounded object-cover flex-shrink-0" />}
-                        <div className="min-w-0">
-                          <p className="text-white text-xs font-medium truncate">{p.name}</p>
-                          <p className="text-[#04d9b5] text-xs">{p.price || '—'}</p>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <p className="text-gray-400 text-xs">
-                  {t('integrations.shopify_connect_desc')}
-                </p>
-
-                {/* Opción principal: OAuth (un clic) */}
-                <form onSubmit={handleShopifyOAuth} className="space-y-3 p-4 rounded-xl bg-[#04d9b5]/5 border border-[#04d9b5]/20">
-                  <p className="text-[#04d9b5] text-xs font-semibold">{t('integrations.recommended_oauth')}</p>
-                  <div>
-                    <input
-                      type="text"
-                      required
-                      placeholder="mi-tienda.myshopify.com"
-                      value={shopifyForm.domain}
-                      onChange={e => setShopifyForm(prev => ({ ...prev, domain: e.target.value }))}
-                      className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#04d9b5]/60"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={shopifyLoading}
-                    className="w-full py-2.5 rounded-lg bg-[#04d9b5] text-black font-semibold text-sm hover:bg-[#04d9b5]/90 transition disabled:opacity-50"
-                  >
-                    {shopifyLoading ? t('integrations.redirecting') : t('integrations.authorize_shopify')}
-                  </button>
-                  <p className="text-gray-500 text-xs">{t('integrations.shopify_oauth_hint')}</p>
-                </form>
-
-                {/* Opción avanzada: token manual */}
-                <details className="group">
-                  <summary className="text-gray-500 text-xs cursor-pointer hover:text-gray-300">
-                    {t('integrations.advanced_token')}
-                  </summary>
-                  <form onSubmit={handleShopifyConnect} className="space-y-3 mt-3">
-                    <div className="flex gap-2">
-                      <button type="button" onClick={() => setShopifyForm(prev => ({ ...prev, tokenType: 'admin' }))}
-                        className={`flex-1 py-1.5 rounded text-xs border ${shopifyForm.tokenType === 'admin' ? 'bg-[#04d9b5]/20 border-[#04d9b5]/50 text-[#04d9b5]' : 'bg-white/5 border-white/10 text-gray-500'}`}>
-                        Admin Token
-                      </button>
-                      <button type="button" onClick={() => setShopifyForm(prev => ({ ...prev, tokenType: 'storefront' }))}
-                        className={`flex-1 py-1.5 rounded text-xs border ${shopifyForm.tokenType === 'storefront' ? 'bg-[#04d9b5]/20 border-[#04d9b5]/50 text-[#04d9b5]' : 'bg-white/5 border-white/10 text-gray-500'}`}>
-                        Storefront Token
-                      </button>
-                    </div>
-                    <input type="password" required
-                      placeholder={shopifyForm.tokenType === 'admin' ? 'shpat_...' : t('integrations.storefront_token_placeholder')}
-                      value={shopifyForm.tokenType === 'admin' ? shopifyForm.adminToken : shopifyForm.storefrontToken}
-                      onChange={e => setShopifyForm(prev => shopifyForm.tokenType === 'admin'
-                        ? { ...prev, adminToken: e.target.value }
-                        : { ...prev, storefrontToken: e.target.value })}
-                      className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/15 text-white text-sm placeholder-gray-500 focus:outline-none focus:border-[#04d9b5]/60"
-                    />
-                    <button type="submit" disabled={shopifyLoading}
-                      className="w-full py-2 rounded-lg bg-white/10 border border-white/20 text-white text-sm hover:bg-white/15 transition disabled:opacity-50">
-                      {shopifyLoading ? t('integrations.saving') : t('integrations.save_token')}
-                    </button>
-                  </form>
-                </details>
-              </div>
-            )}
-          </div>
-        )}
-      </div>
     </div>
   );
 }

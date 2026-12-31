@@ -17,7 +17,7 @@ The platform is designed to be highly customizable for each tenant, allowing for
     - **Dynamic Checkouts**: Generate Stripe checkout links for subscriptions and one-time purchases.
     - **Multiple Channels**: Share payment links via chat, generate QR codes, or send them directly through WhatsApp.
 - **Lead Generation Flow**: A built-in conversational flow to capture leads (name, email, WhatsApp) and save them to the database.
-- **External Product Catalog**: Tenants can link an external product catalog (via URL), which the chatbot can use to answer questions and initiate purchases.
+- **Product Catalogs**: Tenants can manage up to 20 active products directly in their connected Stripe account, or connect Shopify. The assistant reads only the catalog source selected in E-commerce integrations.
 - **Admin & Analytics**:
     - Endpoints for managing tenants, viewing leads, and exporting data.
     - Event tracking for key user interactions.
@@ -136,7 +136,12 @@ A typical request flow for a web chat is as follows:
 ### Tenant & Catalog
 
 -   `GET /v1/widget/bootstrap?tenant=<slug>`: Provides the initial configuration for the chat widget, including tenant details.
--   `GET /v1/catalog?tenant=<slug>`: Retrieves the external product catalog for a specific tenant.
+-   `GET /v1/catalog?tenant=<slug>`: Retrieves the product catalog from the tenant's selected Stripe or Shopify source.
+-   `GET /v1/admin/catalog/products`: Lists active products in the connected Stripe account (maximum 20).
+-   `POST /v1/admin/catalog/products`: Creates a Stripe product and its default price.
+-   `PUT /v1/admin/catalog/products/{product_id}`: Updates a Stripe product and creates a replacement default price.
+-   `DELETE /v1/admin/catalog/products/{product_id}`: Archives a Stripe product.
+-   `GET/PUT /v1/admin/catalog/source`: Reads or changes the selected catalog source (`stripe` or `shopify`).
 
 ### Payments
 
@@ -166,7 +171,7 @@ curl -X POST "http://localhost:8000/v1/tenants" \
   "settings": {
     "tone": "professional and helpful",
     "policies": "No refunds after 30 days.",
-    "catalog_url": "https://example.com/products.json",
+    "catalog_source": "stripe",
     "faq": [
       {"q": "What are your hours?", "a": "9am-5pm Mon-Fri"}
     ]
