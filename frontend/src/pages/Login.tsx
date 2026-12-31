@@ -32,6 +32,17 @@ export default function Login() {
       localStorage.setItem('zia_token', data.access_token)
       localStorage.setItem('token', data.access_token)
 
+      if (data.must_change_password) {
+        navigate('/change-password', { replace: true })
+        return
+      }
+      const profileResponse = await fetch(`${API_BASE}/auth/me`, { headers: { Authorization: `Bearer ${data.access_token}` } })
+      const profile = profileResponse.ok ? await profileResponse.json() : null
+      const isAcidAdmin = profile?.is_acidia_admin || profile?.user?.role === 'admin'
+      if (profile && !profile.onboarding_complete && !isAcidAdmin) {
+        navigate('/onboarding', { replace: true })
+        return
+      }
       const from = (location.state as any)?.from?.pathname || '/dashboard'
       navigate(from, { replace: true })
     } catch (err: any) {
