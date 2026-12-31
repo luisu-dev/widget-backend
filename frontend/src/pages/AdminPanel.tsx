@@ -20,6 +20,22 @@ interface Tenant {
   integrations: Integrations
 }
 
+function apiErrorMessage(payload: any, fallback: string) {
+  const detail = payload?.detail ?? payload?.error ?? payload?.message
+  if (typeof detail === 'string' && detail.trim()) return detail
+  if (Array.isArray(detail)) {
+    const messages = detail
+      .map(item => typeof item === 'string' ? item : item?.msg || item?.message)
+      .filter((item): item is string => typeof item === 'string' && Boolean(item.trim()))
+    if (messages.length) return messages.join(' ')
+  }
+  if (detail && typeof detail === 'object') {
+    const message = detail.message ?? detail.detail ?? detail.error
+    if (typeof message === 'string' && message.trim()) return message
+  }
+  return fallback
+}
+
 export default function AdminPanel() {
   const navigate = useNavigate()
   const token = localStorage.getItem('zia_token')
@@ -95,8 +111,8 @@ export default function AdminPanel() {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
         body: JSON.stringify({ tenant: tenantSlug, email: form.email.trim(), plan_key: form.planKey })
       })
-      const data = await res.json()
-      if (!res.ok) throw new Error(data.detail || 'Error al crear el usuario')
+      const data = await res.json().catch(() => null)
+      if (!res.ok) throw new Error(apiErrorMessage(data, 'Error al crear el usuario'))
       setFormSuccess(`Invitación enviada a ${form.email}. Deberá cambiar su contraseña al ingresar.`)
       setForm({ tenantSlug: '', email: '', planKey: 'starter_web' })
       fetchTenants()
