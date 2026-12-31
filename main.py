@@ -9244,9 +9244,7 @@ async def create_pre_registration(body: PreRegistrationIn):
 
     # Validar que el plan sea válido
     canonical_plan = normalize_plan_key(body.plan)
-    if body.plan == "cart":
-        raise HTTPException(400, "El registro de clientes acepta únicamente los paquetes Starter Web y E-commerce.")
-    if canonical_plan is None:
+    if canonical_plan not in {"starter_web", "ecommerce"}:
         raise HTTPException(400, "Plan inválido. Selecciona Starter Web o E-commerce.")
 
     # Verificar que el slug no esté ya en uso

@@ -28,7 +28,7 @@ export default function Onboarding() {
   const navigate = useNavigate()
   const token = localStorage.getItem('zia_token') || ''
   const [step, setStep] = useState(0)
-  const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce'>('starter_web')
+  const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce' | 'founders'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
   const [useContactForNotifications, setUseContactForNotifications] = useState(false)
   const [useContactForWhatsapp, setUseContactForWhatsapp] = useState(false)
@@ -44,7 +44,7 @@ export default function Onboarding() {
         if (!response.ok) throw new Error('No se pudo cargar tu cuenta.')
         if (profile.onboarding_complete || profile.is_acidia_admin || profile.user?.role === 'admin') { navigate('/dashboard', { replace: true }); return }
         const saved = profile.onboarding || {}
-        setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : 'starter_web')
+        setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : profile.plan === 'founders' ? 'founders' : 'starter_web')
         setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
         setUseContactForNotifications(Boolean(saved.contact_phone && saved.notification_phone === saved.contact_phone))
         setUseContactForWhatsapp(Boolean(saved.contact_phone && saved.whatsapp_business_phone === saved.contact_phone))
@@ -170,7 +170,7 @@ export default function Onboarding() {
           </>}
 
           {step === 3 && <div className="space-y-3">
-            <p style={{ color: 'var(--md-on-surface)' }}>Tu cuenta ya tiene acceso al paquete <strong>{planKey === 'ecommerce' ? 'E-commerce' : 'Starter Web'}</strong>. Puedes terminar ahora y conectar tus servicios cuando estés listo.</p>
+            <p style={{ color: 'var(--md-on-surface)' }}>Tu cuenta ya tiene acceso al paquete <strong>{planKey === 'ecommerce' ? 'E-commerce' : planKey === 'founders' ? 'Founders' : 'Starter Web'}</strong>. Puedes terminar ahora y conectar tus servicios cuando estés listo.</p>
             <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>No perderás esta configuración si sales y vuelves más tarde.</p>
           </div>}
 

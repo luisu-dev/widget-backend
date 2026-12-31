@@ -336,8 +336,13 @@ export default function AdminPanel() {
                 >
                   <option value="starter_web">Starter Web — $2,500 MXN/mes + $2,000 setup</option>
                   <option value="ecommerce">E-commerce — $4,000 MXN/mes + $3,000 setup</option>
+                  <option value="founders">Founders — $500 MXN/mes, sin setup</option>
                 </select>
-                <p className="mt-1 text-xs text-gray-500">AcidIA genera una contraseña temporal segura y la envía por correo.</p>
+                <p className="mt-1 text-xs text-gray-500">
+                  {form.planKey === 'founders'
+                    ? 'La cuenta se activa al crear la invitación. No se inicia un cobro automático; la facturación se gestiona después.'
+                    : 'AcidIA genera una contraseña temporal segura y la envía por correo.'}
+                </p>
               </div>
 
               {formSuccess && (
