@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import FacebookConnect from '../components/dashboard/FacebookConnect'
+import Integrations from '../components/Integrations'
 import WhatsAppCloudConnect from '../components/WhatsAppCloudConnect'
 import { API_BASE } from '../config'
 
@@ -198,6 +199,12 @@ export default function Onboarding() {
 
           {step === 2 && <>
             <div className="space-y-3">
+              <h2 className="text-lg font-semibold" style={{ color: 'var(--md-on-surface)' }}>Conecta tu tienda y catálogo</h2>
+              <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta Stripe o Shopify para que el asistente pueda consultar los productos de tu negocio. Puedes hacerlo después si prefieres.</p>
+              <Integrations token={token} onConnectionChange={() => undefined} planKey={planKey} onboardingEcommerce />
+            </div>
+            <div className="space-y-3">
+              <h2 className="text-lg font-semibold" style={{ color: 'var(--md-on-surface)' }}>Tu sitio web</h2>
               {([
                 ['existing', 'Ya tengo un sitio web'],
                 ['build_with_acidia', 'Quiero que AcidIA desarrolle mi sitio web'],

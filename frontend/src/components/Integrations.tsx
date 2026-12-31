@@ -9,6 +9,7 @@ interface IntegrationsProps {
   token: string;
   onConnectionChange: () => void;
   planKey?: string;
+  onboardingEcommerce?: boolean;
 }
 
 type CalendarFieldKey =
@@ -42,11 +43,11 @@ interface GoogleCalendarItem {
   time_zone?: string;
 }
 
-export default function Integrations({ token, onConnectionChange, planKey = 'starter_web' }: IntegrationsProps) {
-  const canUseEcommerce = planKey === 'ecommerce';
-  const maxCatalogProducts = canUseEcommerce ? 100 : 20;
+export default function Integrations({ token, onConnectionChange, planKey = 'starter_web', onboardingEcommerce = false }: IntegrationsProps) {
+  const canUseEcommerce = onboardingEcommerce || planKey === 'ecommerce';
+  const maxCatalogProducts = planKey === 'ecommerce' ? 100 : 20;
   const { t } = useTranslation();
-  const [activeSection, setActiveSection] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<string | null>(onboardingEcommerce ? 'ecommerce' : null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [connectedPagesCount, setConnectedPagesCount] = useState(0);
@@ -116,16 +117,18 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
 
 
   useEffect(() => {
-    fetchWhatsAppStatus();
     fetchTenants();
-    fetchConnectedPagesCount();
-    fetchGoogleCalendarSettings();
+    if (!onboardingEcommerce) {
+      fetchWhatsAppStatus();
+      fetchConnectedPagesCount();
+      fetchGoogleCalendarSettings();
+    }
     if (canUseEcommerce) fetchShopifyStatus();
     fetchCatalogSource();
   }, []);
 
   useEffect(() => {
-    if (canUseEcommerce) fetchMercadoLibreStatus();
+    if (canUseEcommerce && !onboardingEcommerce) fetchMercadoLibreStatus();
   }, [canUseEcommerce]);
 
   useEffect(() => {
@@ -291,8 +294,17 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       });
       if (res.ok) {
         const data = await res.json();
-        setTenants(data.tenants || []);
+        const ownedTenants = data.tenants || [];
+        if (ownedTenants.length) {
+          setTenants(ownedTenants);
+          return;
+        }
       }
+      const profileResponse = await fetch(`${API_BASE}/auth/me`, { headers: { Authorization: `Bearer ${token}` } });
+      if (!profileResponse.ok) return;
+      const profile = await profileResponse.json();
+      const tenant = profile.tenant;
+      if (tenant?.slug) setTenants([{ slug: tenant.slug, name: tenant.name || tenant.slug, stripe_acct: tenant.stripe_acct || null }]);
     } catch (error) {
       console.error('Error fetching tenants:', error);
     }
@@ -324,6 +336,10 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
           domain: data.domain || undefined,
           shopName: data.shop_name || undefined,
         });
+        if (onboardingEcommerce && data.connected) {
+          setShopifyExpanded(true);
+          void handleShopifyPreview();
+        }
       }
     } catch (error) {
       console.error('Error fetching Shopify status:', error);
@@ -776,13 +792,14 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
 
   return (
     <div className="space-y-6">
-      <div>
+      {!onboardingEcommerce && <div>
         <h2 className="text-2xl font-bold text-white mb-2">{t('integrations.title')}</h2>
         <p className="text-gray-400">
           {t('integrations.subtitle')}
         </p>
-      </div>
+      </div>}
 
+      {!onboardingEcommerce && <>
       {/* Redes Sociales */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
         <button
@@ -1317,6 +1334,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
           </div>
         )}
       </div>
+      </>}
 
       {/* E-commerce */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
@@ -1370,10 +1388,16 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                           <>
                             <span className="text-xs text-green-400">{t('integrations.connected')}</span>
                             <button
+                              onClick={() => document.getElementById('stripe-product-catalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                              className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                            >
+                              Administrar productos
+                            </button>
+                            <button
                               onClick={() => window.open(`${API_BASE}/v1/admin/stripe/dashboard?tenant_slug=${tenant.slug}&token=${token}`, '_blank')}
                               className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
                             >
-                              Dashboard
+                              Dashboard Stripe
                             </button>
                           </>
                         ) : (
@@ -1401,7 +1425,13 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
             <div className="border-t border-white/10"></div>
 
             {/* Mercado Libre */}
-            {canUseEcommerce && <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+            {canUseEcommerce && (onboardingEcommerce ? <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
+              <div>
+                <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
+                <p className="mt-1 text-xs text-gray-400">La conexión con Mercado Libre estará disponible próximamente.</p>
+              </div>
+              <button type="button" disabled className="cursor-not-allowed rounded-lg border border-white/10 bg-white/5 px-4 py-2 text-xs text-gray-500">Próximamente</button>
+            </div> : <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-4">
               <div className="flex items-center justify-between gap-3">
                 <div>
                   <h4 className="text-sm font-semibold text-white">Mercado Libre</h4>
@@ -1428,13 +1458,13 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                   {mercadoLibreQuestions.length === 0 && <p className="text-xs text-gray-500">No hay preguntas cargadas. Consulta para revisar las pendientes.</p>}
                 </div>
               )}
-            </div>}
+            </div>)}
 
             {canUseEcommerce && <div className="border-t border-white/10"></div>}
 
 
             {/* Catálogo de productos: Stripe o Shopify */}
-            <div className="space-y-4">
+            <div id="stripe-product-catalog" className="space-y-4">
               <div>
                 <h4 className="text-sm font-medium text-white">{t('integrations.product_catalog')}</h4>
                 <p className="text-xs text-gray-400 mt-1">{t('integrations.catalog_desc')}</p>
@@ -1533,7 +1563,12 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       {/* ── Shopify: solo E-commerce ── */}
       {canUseEcommerce && <div className="border border-white/10 rounded-xl overflow-hidden bg-white/5">
         <button
-          onClick={() => setShopifyExpanded(prev => !prev)}
+          onClick={() => {
+            const nextExpanded = !shopifyExpanded;
+            setShopifyExpanded(nextExpanded);
+            if (nextExpanded && shopifyStatus?.connected) void handleShopifyPreview();
+          }}
+          aria-expanded={shopifyExpanded}
           className="w-full px-6 py-5 flex items-center justify-between hover:bg-white/5 transition group"
         >
           <div className="flex items-center space-x-4">
@@ -1580,16 +1615,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                   </button>
                 </div>
 
-                <div>
-                  <button
-                    onClick={handleShopifyPreview}
-                    disabled={shopifyProductsLoading}
-                    className="px-4 py-2 rounded-lg bg-white/10 border border-white/20 text-white text-sm hover:bg-white/15 transition disabled:opacity-50"
-                  >
-                    {shopifyProductsLoading ? t('facebook.loading') : t('integrations.view_synced_products')}
-                  </button>
-                </div>
-
+                {shopifyProductsLoading && <p className="text-xs text-gray-400">Cargando catálogo de Shopify…</p>}
                 {shopifyProducts.length > 0 && (
                   <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
                     {shopifyProducts.map((p, i) => (
@@ -1603,6 +1629,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                     ))}
                   </div>
                 )}
+                {!shopifyProductsLoading && shopifyProducts.length === 0 && <p className="text-xs text-gray-500">No hay productos sincronizados para mostrar.</p>}
               </div>
             ) : (
               <div className="space-y-4">
@@ -1672,6 +1699,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
         )}
       </div>
 
+      {!onboardingEcommerce && <>
       {/* Web */}
       <div className="bg-black/40 backdrop-blur border border-white/10 rounded-xl overflow-hidden">
         <button
@@ -1714,6 +1742,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
           </div>
         )}
       </div>
+      </>}
 
 
     </div>
