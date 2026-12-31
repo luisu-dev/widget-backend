@@ -10,6 +10,7 @@ interface IntegrationsProps {
   onConnectionChange: () => void;
   planKey?: string;
   onboardingEcommerce?: boolean;
+  initialSection?: string;
 }
 
 type CalendarFieldKey =
@@ -35,6 +36,8 @@ const CALENDAR_FIELD_OPTIONS: Array<{ key: CalendarFieldKey; labelKey: string }>
   { key: 'time', labelKey: 'integrations.calendar_fields.time' }
 ];
 
+const ecommerceActionButtonClass = 'inline-flex min-h-10 items-center justify-center rounded-lg border border-[#04d9b5]/50 bg-[#04d9b5]/15 px-4 py-2 text-sm font-semibold text-[#04d9b5] transition hover:bg-[#04d9b5]/25 disabled:cursor-not-allowed disabled:opacity-50';
+
 interface GoogleCalendarItem {
   id: string;
   summary: string;
@@ -43,11 +46,11 @@ interface GoogleCalendarItem {
   time_zone?: string;
 }
 
-export default function Integrations({ token, onConnectionChange, planKey = 'starter_web', onboardingEcommerce = false }: IntegrationsProps) {
+export default function Integrations({ token, onConnectionChange, planKey = 'starter_web', onboardingEcommerce = false, initialSection }: IntegrationsProps) {
   const canUseEcommerce = planKey === 'ecommerce';
   const maxCatalogProducts = planKey === 'ecommerce' ? 100 : 20;
   const { t } = useTranslation();
-  const [activeSection, setActiveSection] = useState<string | null>(null);
+  const [activeSection, setActiveSection] = useState<string | null>(initialSection || null);
   const [whatsappStatus, setWhatsappStatus] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [connectedPagesCount, setConnectedPagesCount] = useState(0);
@@ -113,7 +116,8 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   const [catalogFeedback, setCatalogFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [editingCatalogProduct, setEditingCatalogProduct] = useState<string | null>(null);
   const [showCatalogForm, setShowCatalogForm] = useState(false);
-  const [catalogProductForm, setCatalogProductForm] = useState({ name: '', description: '', amount: '', currency: 'mxn', image: '' });
+  const emptyCatalogProductForm = { name: '', description: '', amount: '', currency: 'mxn', image: '', appointmentEnabled: false, appointmentType: '', appointmentDurationMinutes: '30', appointmentCollectFields: ['name', 'email'] as string[] };
+  const [catalogProductForm, setCatalogProductForm] = useState(emptyCatalogProductForm);
 
 
   useEffect(() => {
@@ -485,7 +489,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
   };
 
   const resetCatalogForm = () => {
-    setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' });
+    setCatalogProductForm(emptyCatalogProductForm);
     setEditingCatalogProduct(null);
     setShowCatalogForm(false);
   };
@@ -496,7 +500,11 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       description: product.description || '',
       amount: product.amount == null ? '' : String(product.amount),
       currency: (product.currency || 'MXN').toLowerCase(),
-      image: product.image || ''
+      image: product.image || '',
+      appointmentEnabled: Boolean(product.appointment?.enabled),
+      appointmentType: product.appointment?.type || '',
+      appointmentDurationMinutes: String(product.appointment?.duration_minutes || 30),
+      appointmentCollectFields: product.appointment?.collect_fields || ['name', 'email']
     });
     setEditingCatalogProduct(product.id);
     setShowCatalogForm(true);
@@ -514,7 +522,16 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
       const res = await fetch(endpoint, {
         method: editing ? 'PUT' : 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ ...catalogProductForm, amount: Number(catalogProductForm.amount) })
+        body: JSON.stringify({
+          ...catalogProductForm,
+          amount: Number(catalogProductForm.amount),
+          appointment: {
+            enabled: catalogProductForm.appointmentEnabled,
+            type: catalogProductForm.appointmentType,
+            duration_minutes: Number(catalogProductForm.appointmentDurationMinutes),
+            collect_fields: catalogProductForm.appointmentCollectFields
+          }
+        })
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || 'No se pudo guardar el producto');
@@ -1389,13 +1406,13 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                             <span className="text-xs text-green-400">{t('integrations.connected')}</span>
                             <button
                               onClick={() => document.getElementById('stripe-product-catalog')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
-                              className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                              className={ecommerceActionButtonClass}
                             >
                               Administrar productos
                             </button>
                             <button
                               onClick={() => window.open(`${API_BASE}/v1/admin/stripe/dashboard?tenant_slug=${tenant.slug}&token=${token}`, '_blank')}
-                              className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                              className={ecommerceActionButtonClass}
                             >
                               Dashboard Stripe
                             </button>
@@ -1406,7 +1423,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                               // Redirigir con token en la URL ya que es una redirección de Stripe
                               window.location.href = `${API_BASE}/v1/admin/stripe/onboard?tenant_slug=${tenant.slug}&token=${token}`;
                             }}
-                            className="px-3 py-1 rounded text-xs bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] hover:bg-[#04d9b5]/30 transition"
+                            className={ecommerceActionButtonClass}
                           >
                             {t('integrations.connect')}
                           </button>
@@ -1441,7 +1458,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
               </div>
               {mercadoLibreFeedback && <p className="text-xs text-[#04d9b5]">{mercadoLibreFeedback}</p>}
               {!mercadoLibreStatus?.connected ? (
-                <button onClick={connectMercadoLibre} disabled={mercadoLibreLoading} className="px-4 py-2 rounded-lg bg-[#04d9b5] text-black text-xs font-semibold disabled:opacity-50">{mercadoLibreLoading ? 'Conectando...' : 'Conectar Mercado Libre'}</button>
+                <button onClick={connectMercadoLibre} disabled={mercadoLibreLoading} className={ecommerceActionButtonClass}>{mercadoLibreLoading ? 'Conectando...' : 'Conectar Mercado Libre'}</button>
               ) : (
                 <div className="space-y-3">
                   <div className="flex gap-2">
@@ -1508,7 +1525,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                       <p className="text-xs text-gray-500 mt-1">{t('integrations.catalog_limit', { count: stripeProducts.length, max: maxCatalogProducts })}</p>
                     </div>
                     <button
-                      onClick={() => { setCatalogProductForm({ name: '', description: '', amount: '', currency: 'mxn', image: '' }); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
+                      onClick={() => { setCatalogProductForm(emptyCatalogProductForm); setEditingCatalogProduct(null); setShowCatalogForm(true); }}
                       disabled={stripeProducts.length >= maxCatalogProducts || catalogSaving}
                       className="px-3 py-2 rounded-lg bg-[#04d9b5]/15 border border-[#04d9b5]/30 text-[#04d9b5] text-xs disabled:opacity-40"
                     >
@@ -1530,6 +1547,29 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                         </select>
                       </div>
                       <input type="url" value={catalogProductForm.image} onChange={(e) => setCatalogProductForm(p => ({ ...p, image: e.target.value }))} placeholder={t('integrations.product_image_url')} className="w-full px-3 py-2 rounded-lg bg-white/5 border border-white/10 text-white text-xs" />
+                      <label className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
+                        <span>
+                          <span className="block text-sm font-medium text-white">Este producto es una cita</span>
+                          <span className="mt-1 block text-xs text-gray-400">Se solicitará un horario y el pago antes de confirmar en Google Calendar.</span>
+                        </span>
+                        <input type="checkbox" checked={catalogProductForm.appointmentEnabled} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentEnabled: e.target.checked }))} className="h-4 w-4 accent-[#04d9b5]" />
+                      </label>
+                      {catalogProductForm.appointmentEnabled && <div className="space-y-3 rounded-lg border border-[#04d9b5]/20 bg-[#04d9b5]/5 p-3">
+                        <input required value={catalogProductForm.appointmentType} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentType: e.target.value }))} placeholder="Tipo de cita (ej. Consulta inicial)" className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white" />
+                        <label className="block text-xs text-gray-300">Duración
+                          <select value={catalogProductForm.appointmentDurationMinutes} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentDurationMinutes: e.target.value }))} className="mt-1 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-sm text-white">
+                            {[15, 30, 45, 60, 90, 120].map(minutes => <option key={minutes} value={minutes} className="bg-gray-900">{minutes} minutos</option>)}
+                          </select>
+                        </label>
+                        <fieldset className="space-y-2">
+                          <legend className="text-xs text-gray-300">Datos que pediremos antes del pago</legend>
+                          {CALENDAR_FIELD_OPTIONS.filter(field => !['date', 'time', 'service'].includes(field.key)).map(field => <label key={field.key} className="flex items-center gap-2 text-xs text-gray-300">
+                            <input type="checkbox" checked={field.key === 'name' || catalogProductForm.appointmentCollectFields.includes(field.key)} disabled={field.key === 'name'} onChange={e => setCatalogProductForm(p => ({ ...p, appointmentCollectFields: e.target.checked ? [...p.appointmentCollectFields, field.key] : p.appointmentCollectFields.filter(key => key !== field.key) }))} className="accent-[#04d9b5]" />
+                            {field.key === 'name' ? 'Nombre (requerido)' : t(field.labelKey)}
+                          </label>)}
+                        </fieldset>
+                        <p className="text-xs text-gray-400">Los horarios se consultan según la disponibilidad y zona horaria configuradas en Google Calendar. Stripe debe confirmar el pago para crear la cita.</p>
+                      </div>}
                       <div className="flex justify-end gap-2">
                         <button type="button" onClick={resetCatalogForm} className="px-3 py-2 text-xs text-gray-400">{t('integrations.cancel')}</button>
                         <button type="submit" disabled={catalogSaving} className="px-3 py-2 rounded-lg bg-[#04d9b5]/20 border border-[#04d9b5]/40 text-[#04d9b5] text-xs disabled:opacity-50">{catalogSaving ? t('integrations.saving') : t('integrations.save_product')}</button>
@@ -1545,7 +1585,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                         <div key={product.id} className="flex items-center gap-3 rounded-lg border border-white/10 bg-white/[0.03] p-3">
                           {product.image ? <img src={product.image} alt="" className="h-12 w-12 rounded-md object-cover bg-white/5" /> : <div className="h-12 w-12 rounded-md bg-white/5 flex items-center justify-center text-gray-600 text-xs">—</div>}
                           <div className="min-w-0 flex-1">
-                            <p className="text-xs font-medium text-white truncate">{product.name}</p>
+                            <p className="text-xs font-medium text-white truncate">{product.name}{product.appointment?.enabled ? <span className="ml-2 rounded-full border border-[#04d9b5]/30 bg-[#04d9b5]/10 px-2 py-0.5 text-[10px] text-[#04d9b5]">Cita · {product.appointment.type}</span> : null}</p>
                             <p className="text-xs text-[#04d9b5] mt-1">{product.price_display}</p>
                           </div>
                           <button onClick={() => startEditCatalogProduct(product)} disabled={catalogSaving} className="text-xs text-gray-300 hover:text-white">{t('integrations.edit')}</button>
@@ -1653,7 +1693,7 @@ export default function Integrations({ token, onConnectionChange, planKey = 'sta
                   <button
                     type="submit"
                     disabled={shopifyLoading}
-                    className="w-full py-2.5 rounded-lg bg-[#04d9b5] text-black font-semibold text-sm hover:bg-[#04d9b5]/90 transition disabled:opacity-50"
+                    className={`${ecommerceActionButtonClass} w-full`}
                   >
                     {shopifyLoading ? t('integrations.redirecting') : t('integrations.authorize_shopify')}
                   </button>

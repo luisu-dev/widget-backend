@@ -940,7 +940,7 @@ async def list_google_calendars_for_tenant(t: Optional[dict]) -> List[dict]:
     calendars.sort(key=lambda c: (not c["primary"], c["summary"].lower()))
     return calendars
 
-async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data: dict) -> dict:
+async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data: dict, *, tentative: bool = False) -> dict:
     cfg = calendar_cfg_from_tenant(t)
     if not cfg["calendar_id"]:
         raise RuntimeError("Calendar ID no configurado")
@@ -956,11 +956,16 @@ async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data
         tz = ZoneInfo("UTC")
 
     dt_start = datetime.strptime(f"{date_s} {time_s}", "%Y-%m-%d %H:%M").replace(tzinfo=tz)
-    dt_end = dt_start + timedelta(minutes=cfg["duration_minutes"])
+    try:
+        duration_minutes = max(15, min(180, int(booking_data.get("duration_minutes") or cfg["duration_minutes"])))
+    except (TypeError, ValueError):
+        duration_minutes = cfg["duration_minutes"]
+    dt_end = dt_start + timedelta(minutes=duration_minutes)
 
-    summary = f"Cita - {booking_data.get('name') or 'Nuevo prospecto'}"
-    if booking_data.get("service"):
-        summary = f"{summary} ({booking_data['service']})"
+    summary = f"{'Reserva pendiente de pago' if tentative else 'Cita'} - {booking_data.get('name') or 'Nuevo prospecto'}"
+    appointment_type = booking_data.get("appointment_type") or booking_data.get("service")
+    if appointment_type:
+        summary = f"{summary} ({appointment_type})"
 
     lines = [
         f"Session ID: {sid}",
@@ -968,7 +973,7 @@ async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data
         "",
         "Datos recolectados:",
     ]
-    for key in cfg["collect_fields"]:
+    for key in booking_data.get("collected_fields") or cfg["collect_fields"]:
         val = booking_data.get(key)
         if not val:
             continue
@@ -979,10 +984,17 @@ async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data
     event_payload: Dict[str, Any] = {
         "summary": summary,
         "description": description,
+        "status": "tentative" if tentative else "confirmed",
         "start": {"dateTime": dt_start.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": cfg["timezone"]},
         "end": {"dateTime": dt_end.strftime("%Y-%m-%dT%H:%M:%S"), "timeZone": cfg["timezone"]},
     }
-    if booking_data.get("email") and is_email(booking_data["email"]):
+    if tentative:
+        event_payload["extendedProperties"] = {"private": {
+            "acidia_appointment_hold": "true",
+            "acidia_hold_expires_at": (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat(),
+            "acidia_contact_email": booking_data.get("email") if is_email(str(booking_data.get("email") or "")) else "",
+        }}
+    if not tentative and booking_data.get("email") and is_email(booking_data["email"]):
         event_payload["attendees"] = [{"email": booking_data["email"]}]
 
     token = await get_google_access_token_for_tenant(t)
@@ -1007,6 +1019,85 @@ async def create_google_calendar_event(t: Optional[dict], sid: str, booking_data
         "start": out.get("start"),
         "end": out.get("end"),
     }
+
+
+async def update_google_calendar_event(t: Optional[dict], event_id: str, *, delete: bool = False) -> bool:
+    cfg = calendar_cfg_from_tenant(t)
+    if not cfg["calendar_id"] or not event_id:
+        return False
+    token = await get_google_access_token_for_tenant(t)
+    calendar_id = quote(cfg["calendar_id"], safe="")
+    url = f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events/{quote(event_id, safe='')}"
+    async with httpx.AsyncClient(timeout=20) as hc:
+        if delete:
+            response = await hc.delete(url, headers={"Authorization": f"Bearer {token}"})
+        else:
+            current = await hc.get(url, headers={"Authorization": f"Bearer {token}"})
+            if current.status_code != 200:
+                return False
+            event = current.json()
+            private = ((event.get("extendedProperties") or {}).get("private") or {})
+            if event.get("status") == "confirmed" or private.get("acidia_appointment_hold") == "false":
+                return True
+            expires = private.get("acidia_hold_expires_at")
+            if expires:
+                try:
+                    if datetime.fromisoformat(expires.replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+                        await hc.delete(url, headers={"Authorization": f"Bearer {token}"})
+                        return False
+                except (TypeError, ValueError):
+                    return False
+            summary = str(event.get("summary") or "Cita")
+            summary = summary.replace("Reserva pendiente de pago - ", "Cita confirmada - ", 1)
+            attendees = event.get("attendees", [])
+            hold_email = str(private.get("acidia_contact_email") or "")
+            if hold_email and is_email(hold_email) and not any(item.get("email") == hold_email for item in attendees):
+                attendees.append({"email": hold_email})
+            response = await hc.patch(
+                url,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                params={"sendUpdates": "all"},
+                json={
+                    "status": "confirmed",
+                    "summary": summary,
+                    "attendees": attendees,
+                    "extendedProperties": {"private": {**private, "acidia_appointment_hold": "false"}},
+                },
+            )
+    if delete and response.status_code == 404:
+        return True
+    return response.status_code in ({200, 204} if delete else {200})
+
+
+async def cleanup_expired_google_appointment_holds(t: Optional[dict]) -> None:
+    cfg = calendar_cfg_from_tenant(t)
+    if not cfg["calendar_id"]:
+        return
+    try:
+        token = await get_google_access_token_for_tenant(t)
+        calendar_id = quote(cfg["calendar_id"], safe="")
+        async with httpx.AsyncClient(timeout=20) as hc:
+            response = await hc.get(
+                f"https://www.googleapis.com/calendar/v3/calendars/{calendar_id}/events",
+                headers={"Authorization": f"Bearer {token}"},
+                params={"privateExtendedProperty": "acidia_appointment_hold=true", "singleEvents": "true", "maxResults": 250},
+            )
+        if response.status_code != 200:
+            return
+        now = datetime.now(timezone.utc)
+        for event in response.json().get("items", []):
+            private = ((event.get("extendedProperties") or {}).get("private") or {})
+            expires = private.get("acidia_hold_expires_at")
+            if not expires:
+                continue
+            try:
+                expiration = datetime.fromisoformat(expires.replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                continue
+            if expiration <= now and event.get("id"):
+                await update_google_calendar_event(t, event["id"], delete=True)
+    except Exception as error:
+        log.warning("Could not clean expired Google appointment holds: %s", error)
 
 def booking_question_for_field(field_key: str) -> str:
     return BOOKING_FIELD_DEFS.get(field_key, {}).get("question") or "Compárteme este dato, por favor."
@@ -2497,6 +2588,12 @@ async def fetch_stripe_catalog(tenant: dict) -> list[dict]:
             "image": images[0] if images else None,
             "url": getattr(product, "url", None),
             "metadata": dict(getattr(product, "metadata", {}) or {}),
+            "appointment": {
+                "enabled": str((getattr(product, "metadata", {}) or {}).get("acidia_appointment_enabled") or "false").lower() == "true",
+                "type": (getattr(product, "metadata", {}) or {}).get("acidia_appointment_type") or "",
+                "duration_minutes": int((getattr(product, "metadata", {}) or {}).get("acidia_appointment_duration") or 30),
+                "collect_fields": [field for field in str((getattr(product, "metadata", {}) or {}).get("acidia_appointment_fields") or "name,email").split(",") if field],
+            },
             "raw": {"stripe": True},
         })
     return items
@@ -2740,7 +2837,7 @@ async def fetch_shopify_catalog(tenant: dict) -> list[dict]:
 
     return products
 
-async def _create_checkout_for_item(t: dict | None, item: dict, qty: int = 1, mode: str = "payment") -> dict:
+async def _create_checkout_for_item(t: dict | None, item: dict, qty: int = 1, mode: str = "payment", appointment_hold_event_id: str = "") -> dict:
     metadata = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
     source = str(metadata.get("source") or "")
     variant_id = str(metadata.get("variant_id") or "").strip()
@@ -2777,7 +2874,12 @@ async def _create_checkout_for_item(t: dict | None, item: dict, qty: int = 1, mo
             line_items=[{"price": price_id, "quantity": max(1, int(qty))}],
             success_url=f"{SITE_URL}/pago-exitoso?sid={{CHECKOUT_SESSION_ID}}",
             cancel_url=f"{SITE_URL}/pago-cancelado",
-            metadata={"tenant": (t or {}).get("slug", "public"), "product_id": product_id or None},
+            metadata={
+                "tenant": (t or {}).get("slug", "public"),
+                "product_id": product_id or None,
+                "appointment_hold_event_id": appointment_hold_event_id or "",
+                "appointment_type": str((metadata.get("acidia_appointment_type") or "") if appointment_hold_event_id else "")[:200],
+            },
             stripe_account=acct,
         )
         if mode == "payment":
@@ -3836,8 +3938,10 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
             flow = get_flow(sid)
             booking_cfg = calendar_cfg_from_tenant(t)
             if flow.get("stage"):
+                is_appointment_flow = str(flow.get("stage") or "").startswith("appointment_")
+                cancel_appointment = any(k in text_lc for k in ["cancelar", "cancel", "salir", "reiniciar"])
                 reset_keys = ["precio", "cost", "cotiza", "catalog", "catalogo", "producto", "plan", "gracias", "otra", "cancel"]
-                if purchase_intent or any(k in text_lc for k in reset_keys) or text_lc.endswith("?"):
+                if (is_appointment_flow and cancel_appointment) or (not is_appointment_flow and (purchase_intent or any(k in text_lc for k in reset_keys) or text_lc.endswith("?"))):
                     log.debug(f"[chat][flow] reset sid={sid}")
                     reset_contact_flow(sid)
                     flow = get_flow(sid)
@@ -3847,6 +3951,14 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 add_message(sid, "assistant", off_msg)
                 asyncio.create_task(log_message(tenant or "public", sid, "web", "out", off_msg, author="assistant"))
                 yield sse_event(json.dumps({"content": off_msg}), event="delta")
+                yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                return
+
+            if str(flow.get("stage") or "").startswith("appointment_"):
+                appointment_result = await continue_product_appointment(sid, input.message or "", t)
+                yield sse_event(json.dumps({"content": appointment_result["content"]}), event="delta")
+                if appointment_result.get("checkout_url"):
+                    yield sse_event(json.dumps({"checkout_url": appointment_result["checkout_url"], "label": appointment_result.get("label")}), event="ui")
                 yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
                 return
 
@@ -3971,6 +4083,11 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                 item = _match_catalog_item(text_lc, catalog_items)
                 if item:
                     try:
+                        if (item.get("appointment") or {}).get("enabled"):
+                            appointment_message = await begin_product_appointment(sid, t, item)
+                            yield sse_event(json.dumps({"content": appointment_message}), event="delta")
+                            yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                            return
                         session = await _create_checkout_for_item(t, item, qty=1, mode="payment")
                         name = (item.get("name") or "este producto")
                         yield sse_event(json.dumps({"content": f"Perfecto. Te dejo el enlace para completar la compra de {name}."}), event="delta")
@@ -3985,6 +4102,11 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                     safe_items = [x for x in catalog_items if (x.get("price_id") or x.get("product_id"))]
                     if len(safe_items) == 1:
                         try:
+                            if (safe_items[0].get("appointment") or {}).get("enabled"):
+                                appointment_message = await begin_product_appointment(sid, t, safe_items[0])
+                                yield sse_event(json.dumps({"content": appointment_message}), event="delta")
+                                yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                                return
                             session = await _create_checkout_for_item(t, safe_items[0], qty=1, mode="payment")
                             name = (safe_items[0].get("name") or "este producto")
                             yield sse_event(json.dumps({"content": f"Puedo procesarlo ya. Aquí tienes el enlace para {name}."}), event="delta")
@@ -3994,6 +4116,15 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
                             return
                         except Exception as e:
                             log.warning(f"checkout directo (1 item) falló: {e}")
+                    appointment_choices = [item for item in safe_items if (item.get("appointment") or {}).get("enabled")]
+                    if len(appointment_choices) > 1 and len(appointment_choices) == len(safe_items):
+                        flow["stage"] = "appointment_choose_product"
+                        flow["appointment_products"] = appointment_choices
+                        lines = ["¿Qué tipo de cita quieres agendar?"]
+                        lines.extend(f"{index}. {item.get('name')} — {(item.get('appointment') or {}).get('type') or 'Cita'}" for index, item in enumerate(appointment_choices[:8], 1))
+                        yield sse_event(json.dumps({"content": "\n".join(lines)}), event="delta")
+                        yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                        return
                     # Mostrar chips de selección
                     names = [x.get("name") for x in safe_items[:3] if x.get("name")]
                     if names:
@@ -4004,6 +4135,23 @@ async def chat_stream(input: ChatIn, request: Request, tenant: str = Query(defau
 
             # ——— SOLO si no hubo compra, corren los flows de contacto/cotización ———
             if flow["stage"] is None and wants_booking(input.message):
+                appointment_items = [item for item in catalog_items if (item.get("appointment") or {}).get("enabled")]
+                matched_appointment = _match_catalog_item(text_lc, appointment_items) if appointment_items else None
+                if not matched_appointment and len(appointment_items) == 1:
+                    matched_appointment = appointment_items[0]
+                if matched_appointment:
+                    appointment_message = await begin_product_appointment(sid, t, matched_appointment)
+                    yield sse_event(json.dumps({"content": appointment_message}), event="delta")
+                    yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                    return
+                if len(appointment_items) > 1:
+                    flow["stage"] = "appointment_choose_product"
+                    flow["appointment_products"] = appointment_items
+                    lines = ["¿Qué tipo de cita quieres agendar?"]
+                    lines.extend(f"{index}. {item.get('name')} — {(item.get('appointment') or {}).get('type') or 'Cita'}" for index, item in enumerate(appointment_items[:8], 1))
+                    yield sse_event(json.dumps({"content": "\n".join(lines)}), event="delta")
+                    yield sse_event(json.dumps({"done": True, "sessionId": sid}), event="done")
+                    return
                 if not google_calendar_ready_for_tenant(t):
                     msg = "Podemos agendarte, pero Google Calendar aún no está configurado. Si quieres, te tomo tus datos por WhatsApp o correo."
                     yield sse_event(json.dumps({"content": msg}), event="delta")
@@ -7058,6 +7206,7 @@ async def get_available_slots(t: Optional[dict], days_ahead: int = 5, slot_durat
     en los próximos days_ahead días hábiles, dentro del horario laboral del tenant.
     """
     cfg = calendar_cfg_from_tenant(t)
+    await cleanup_expired_google_appointment_holds(t)
     calendar_id = cfg.get("calendar_id")
     if not calendar_id:
         return []
@@ -7133,6 +7282,97 @@ async def get_available_slots(t: Optional[dict], days_ahead: int = 5, slot_durat
     return slots
 
 
+async def begin_product_appointment(sid: str, t: Optional[dict], item: dict) -> str:
+    if not google_calendar_ready_for_tenant(t):
+        return "Este servicio requiere Google Calendar. El negocio todavía no lo tiene conectado y configurado."
+    if not _tenant_stripe_acct(t):
+        return "Este servicio requiere pago en línea, pero Stripe todavía no está conectado para este negocio."
+    appointment = item.get("appointment") or {}
+    try:
+        duration = int(appointment.get("duration_minutes") or 30)
+    except (TypeError, ValueError):
+        duration = 30
+    slots = await get_available_slots(t, slot_duration_min=duration)
+    if not slots:
+        return "No encontré horarios disponibles para esta cita. Intenta más tarde o contacta al negocio."
+    fields = appointment.get("collect_fields") or ["name", "email"]
+    fields = ["name"] + [field for field in fields if field != "name"]
+    flow = get_flow(sid)
+    flow.update({
+        "stage": "appointment_pick_slot",
+        "appointment_product": item,
+        "appointment_fields": fields,
+        "appointment_index": 0,
+        "available_slots": slots,
+        "booking_answers": {},
+    })
+    lines = [f"Para agendar *{item.get('name') or 'esta cita'}* ({appointment.get('type') or 'Cita'}), elige un horario:"]
+    lines.extend(f"{index}. {slot['label']}" for index, slot in enumerate(slots, 1))
+    lines.append("Responde con el número de horario. Lo apartaremos durante 10 minutos mientras realizas el pago.")
+    return "\n".join(lines)
+
+
+async def continue_product_appointment(sid: str, message: str, t: Optional[dict]) -> dict:
+    flow = get_flow(sid)
+    if flow.get("stage") == "appointment_choose_product":
+        products = flow.get("appointment_products") or []
+        try:
+            index = int((message or "").strip()) - 1
+            product = products[index]
+        except (ValueError, IndexError):
+            return {"content": "Responde con el número de uno de los servicios de cita que te mostré."}
+        flow["stage"] = None
+        return {"content": await begin_product_appointment(sid, t, product)}
+    product = flow.get("appointment_product") or {}
+    appointment = product.get("appointment") or {}
+    if flow.get("stage") == "appointment_pick_slot":
+        slots = flow.get("available_slots") or []
+        try:
+            index = int((message or "").strip()) - 1
+            chosen = slots[index]
+        except (ValueError, IndexError):
+            return {"content": "Responde con el número de uno de los horarios que te mostré."}
+        answers = flow.setdefault("booking_answers", {})
+        answers.update({"date": chosen["date"], "time": chosen["time"]})
+        flow["stage"] = "appointment_collect"
+        flow["appointment_index"] = 0
+        field = (flow.get("appointment_fields") or ["name"])[0]
+        return {"content": f"Elegiste *{chosen['label']}*. {booking_question_for_field(field)}"}
+
+    fields = flow.get("appointment_fields") or ["name"]
+    index = int(flow.get("appointment_index") or 0)
+    field = fields[index]
+    valid, normalized, error = validate_booking_field_value(field, message or "")
+    if not valid:
+        return {"content": f"{error}\n{booking_question_for_field(field)}"}
+    answers = flow.setdefault("booking_answers", {})
+    answers[field] = normalized
+    index += 1
+    flow["appointment_index"] = index
+    if index < len(fields):
+        return {"content": booking_question_for_field(fields[index])}
+
+    answers["appointment_type"] = appointment.get("type") or product.get("name") or "Cita"
+    answers["duration_minutes"] = appointment.get("duration_minutes") or 30
+    answers["collected_fields"] = fields
+    hold = None
+    try:
+        hold = await create_google_calendar_event(t, sid, answers, tentative=True)
+        session = await _create_checkout_for_item(t, product, qty=1, mode="payment", appointment_hold_event_id=hold.get("id") or "")
+        reset_contact_flow(sid)
+        return {
+            "content": f"Ya aparté el horario durante 10 minutos. Completa el pago de {product.get('name') or 'la cita'} para confirmar tu cita.",
+            "checkout_url": session.get("url"),
+            "label": "Pagar y confirmar cita",
+        }
+    except Exception as error:
+        if hold and hold.get("id"):
+            await update_google_calendar_event(t, hold["id"], delete=True)
+        reset_contact_flow(sid)
+        log.warning("Could not start paid appointment checkout: %s", error)
+        return {"content": "No pude iniciar el pago de esta cita. No se cobró nada; intenta nuevamente."}
+
+
 async def handle_booking_flow_wa(sid: str, message: str, t: Optional[dict], tenant_slug: str) -> Optional[str]:
     """
     Maneja el flujo de citas para WhatsApp.
@@ -7141,6 +7381,28 @@ async def handle_booking_flow_wa(sid: str, message: str, t: Optional[dict], tena
     booking_cfg = calendar_cfg_from_tenant(t)
     flow = get_flow(sid)
     text_lc = (message or "").lower()
+
+    if flow.get("stage") and any(k in text_lc for k in ["cancelar", "cancel", "salir", "reiniciar", "otro tema"]):
+        reset_contact_flow(sid)
+        return "Entendido, cancelé el proceso. ¿En qué más te ayudo?"
+
+    if str(flow.get("stage") or "").startswith("appointment_"):
+        result = await continue_product_appointment(sid, message, t)
+        return result["content"] + (f"\n\nPagar y confirmar: {result['checkout_url']}" if result.get("checkout_url") else "")
+
+    if flow.get("stage") is None and (wants_booking(message) or any(word in text_lc for word in ["comprar", "pagar", "checkout"])):
+        appointment_items = [item for item in await fetch_catalog_for_tenant(t) if (item.get("appointment") or {}).get("enabled")]
+        match = _match_catalog_item(text_lc, appointment_items) if appointment_items else None
+        if not match and len(appointment_items) == 1:
+            match = appointment_items[0]
+        if match:
+            return await begin_product_appointment(sid, t, match)
+        if len(appointment_items) > 1 and wants_booking(message):
+            flow["stage"] = "appointment_choose_product"
+            flow["appointment_products"] = appointment_items
+            lines = ["¿Qué tipo de cita quieres agendar?"]
+            lines.extend(f"{index}. {item.get('name')} — {(item.get('appointment') or {}).get('type') or 'Cita'}" for index, item in enumerate(appointment_items[:8], 1))
+            return "\n".join(lines)
 
     # Reset si el usuario quiere salir del flujo
     if flow.get("stage") and any(k in text_lc for k in ["cancelar", "cancel", "salir", "reiniciar", "otro tema"]):
@@ -8463,6 +8725,12 @@ def _stripe_catalog_product_payload(product, acct: str) -> dict:
     amount = getattr(default_price, "unit_amount", None) if default_price else None
     currency = (getattr(default_price, "currency", "mxn") if default_price else "mxn").upper()
     images = getattr(product, "images", []) or []
+    metadata = dict(getattr(product, "metadata", {}) or {})
+    appointment_fields = [field for field in str(metadata.get("acidia_appointment_fields") or "name,email").split(",") if field]
+    try:
+        appointment_duration = int(metadata.get("acidia_appointment_duration") or 30)
+    except (TypeError, ValueError):
+        appointment_duration = 30
     return {
         "id": product.id,
         "name": getattr(product, "name", "") or "",
@@ -8474,6 +8742,37 @@ def _stripe_catalog_product_payload(product, acct: str) -> dict:
         "price_display": f"${amount / 100:,.2f} {currency}" if amount is not None else "Sin precio",
         "active": bool(getattr(product, "active", True)),
         "created": getattr(product, "created", None),
+        "appointment": {
+            "enabled": str(metadata.get("acidia_appointment_enabled") or "false").lower() == "true",
+            "type": metadata.get("acidia_appointment_type") or "",
+            "duration_minutes": appointment_duration,
+            "collect_fields": appointment_fields,
+        },
+    }
+
+
+def _catalog_appointment_metadata(body: dict) -> dict:
+    appointment = body.get("appointment") if isinstance(body.get("appointment"), dict) else {}
+    enabled = bool(appointment.get("enabled"))
+    appointment_type = str(appointment.get("type") or "").strip()
+    try:
+        duration = int(appointment.get("duration_minutes") or 30)
+    except (TypeError, ValueError):
+        duration = 30
+    raw_fields = appointment.get("collect_fields") or ["name", "email"]
+    allowed_fields = {"name", "email", "whatsapp", "phone", "company", "notes"}
+    fields = [str(field) for field in raw_fields if str(field) in allowed_fields] if isinstance(raw_fields, list) else []
+    if enabled and not appointment_type:
+        raise HTTPException(400, "Indica el tipo de cita para este producto.")
+    if duration not in {15, 30, 45, 60, 90, 120}:
+        raise HTTPException(400, "La duración de la cita no es válida.")
+    if enabled and not fields:
+        raise HTTPException(400, "Selecciona al menos un dato para recopilar.")
+    return {
+        "acidia_appointment_enabled": "true" if enabled else "false",
+        "acidia_appointment_type": appointment_type if enabled else "",
+        "acidia_appointment_duration": str(duration),
+        "acidia_appointment_fields": ",".join(fields or ["name", "email"]),
     }
 
 
@@ -8521,7 +8820,7 @@ async def stripe_catalog_create(body: dict, current=Depends(require_user)):
         active_products = _stripe_catalog_active_products(acct)
         if len(active_products) >= product_limit:
             raise HTTPException(409, f"Tu paquete admite hasta {product_limit} productos activos.")
-        product_args = {"name": name, "description": description, "metadata": {"acidia_managed": "true", "tenant_slug": tenant["slug"]}, "stripe_account": acct}
+        product_args = {"name": name, "description": description, "metadata": {"acidia_managed": "true", "tenant_slug": tenant["slug"], **_catalog_appointment_metadata(body)}, "stripe_account": acct}
         if image:
             product_args["images"] = [image]
         product = stripe.Product.create(**product_args)
@@ -8564,7 +8863,9 @@ async def stripe_catalog_update(product_id: str, body: dict, current=Depends(req
         existing = stripe.Product.retrieve(product_id, expand=["default_price"], stripe_account=acct)
         old_price = getattr(existing, "default_price", None)
         old_price_id = old_price if isinstance(old_price, str) else getattr(old_price, "id", None)
-        product_args = {"name": name, "description": description, "images": [image] if image else [], "stripe_account": acct}
+        metadata = dict(getattr(existing, "metadata", {}) or {})
+        metadata.update(_catalog_appointment_metadata(body))
+        product_args = {"name": name, "description": description, "images": [image] if image else [], "metadata": metadata, "stripe_account": acct}
         product = stripe.Product.modify(product_id, **product_args)
         price = stripe.Price.create(product=product_id, unit_amount=round(amount * 100), currency=currency, stripe_account=acct)
         product = stripe.Product.modify(product_id, default_price=price.id, stripe_account=acct)
@@ -9726,6 +10027,33 @@ async def stripe_webhook(request: Request):
     etype = event["type"]
     data = event["data"]["object"]
 
+    async def finalize_appointment_payment(checkout: dict) -> None:
+        metadata = checkout.get("metadata", {}) or {}
+        hold_event_id = str(metadata.get("appointment_hold_event_id") or "").strip()
+        if not hold_event_id:
+            return
+        appointment_tenant = await fetch_tenant(str(metadata.get("tenant") or tenant_slug))
+        confirmed = await update_google_calendar_event(appointment_tenant, hold_event_id)
+        if confirmed:
+            asyncio.create_task(store_event(tenant_slug, str(checkout.get("id") or "stripe"), "appointment_paid_and_confirmed", {
+                "product_id": metadata.get("product_id"), "appointment_type": metadata.get("appointment_type"), "calendar_event_id": hold_event_id,
+            }))
+            return
+        payment_intent = checkout.get("payment_intent")
+        if payment_intent and acct:
+            try:
+                stripe.Refund.create(
+                    payment_intent=payment_intent,
+                    stripe_account=acct,
+                    reason="requested_by_customer",
+                    idempotency_key=f"appointment-expired-{checkout.get('id') or hold_event_id}",
+                )
+            except Exception as refund_error:
+                log.exception("Could not refund expired appointment payment: %s", refund_error)
+        asyncio.create_task(store_event(tenant_slug, str(checkout.get("id") or "stripe"), "appointment_hold_expired_after_payment", {
+            "product_id": metadata.get("product_id"), "calendar_event_id": hold_event_id,
+        }))
+
     # Ejemplos mínimos de manejo:
     if etype == "checkout.session.completed":
         sub_id = data.get("subscription")
@@ -9755,6 +10083,8 @@ async def stripe_webhook(request: Request):
                 log.info(f"Checkout aún no pagado; esperando confirmación asíncrona: {sid}")
         else:
             # Checkout normal (no es un nuevo tenant)
+            if metadata.get("appointment_hold_event_id") and data.get("payment_status") in {"paid", "no_payment_required"}:
+                await finalize_appointment_payment(data)
             asyncio.create_task(store_event(tenant_slug, sid or "stripe", "stripe_checkout_completed",
                                             {"subscription": sub_id, "customer": cust_id}))
 
@@ -9769,11 +10099,16 @@ async def stripe_webhook(request: Request):
                 stripe_customer_id=data.get("customer"),
                 stripe_subscription_id=data.get("subscription"),
             )
+        elif metadata.get("appointment_hold_event_id"):
+            await finalize_appointment_payment(data)
     elif etype == "invoice.paid":
         asyncio.create_task(store_event(tenant_slug, "stripe", "stripe_invoice_paid",
                                         {"invoice": data.get("id")}))
     elif etype == "checkout.session.expired":
         metadata = data.get("metadata", {}) or {}
+        if metadata.get("appointment_hold_event_id"):
+            appointment_tenant = await fetch_tenant(str(metadata.get("tenant") or tenant_slug))
+            await update_google_calendar_event(appointment_tenant, str(metadata["appointment_hold_event_id"]), delete=True)
         if metadata.get("is_new_tenant") == "true":
             asyncio.create_task(mark_pre_registration_payment_issue(
                 registration_id=metadata.get("registration_id"),
@@ -9784,6 +10119,11 @@ async def stripe_webhook(request: Request):
         else:
             asyncio.create_task(store_event(tenant_slug, data.get("id") or "stripe", "stripe_checkout_expired",
                                             {"customer": data.get("customer")}))
+    elif etype == "checkout.session.async_payment_failed":
+        metadata = data.get("metadata", {}) or {}
+        if metadata.get("appointment_hold_event_id"):
+            appointment_tenant = await fetch_tenant(str(metadata.get("tenant") or tenant_slug))
+            await update_google_calendar_event(appointment_tenant, str(metadata["appointment_hold_event_id"]), delete=True)
     elif etype == "invoice.payment_failed":
         sub_id = data.get("subscription")
         asyncio.create_task(store_event(tenant_slug, "stripe", "stripe_invoice_payment_failed",

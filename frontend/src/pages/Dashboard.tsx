@@ -624,6 +624,7 @@ function Dashboard() {
 
   const TABS = [
     { id: 'integrations', label: t('dashboard.tabs.integrations') },
+    { id: 'catalog',      label: 'Catálogo' },
     { id: 'messages',     label: t('dashboard.tabs.messages') },
     { id: 'metrics',      label: t('dashboard.tabs.metrics') },
     { id: 'settings',     label: t('dashboard.tabs.settings') },
@@ -817,6 +818,20 @@ function Dashboard() {
           <Integrations
             token={token}
             planKey={profile.plan || 'starter_web'}
+            onConnectionChange={() => {
+              fetchProfile(false);
+              fetchFacebookPages();
+            }}
+          />
+        )}
+
+        {/* ── Tab: Product catalog ── */}
+        {activeTab === 'catalog' && (
+          <Integrations
+            token={token}
+            planKey={profile.plan || 'starter_web'}
+            onboardingEcommerce
+            initialSection="ecommerce"
             onConnectionChange={() => {
               fetchProfile(false);
               fetchFacebookPages();
