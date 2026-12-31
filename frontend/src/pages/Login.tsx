@@ -38,7 +38,8 @@ export default function Login() {
       }
       const profileResponse = await fetch(`${API_BASE}/auth/me`, { headers: { Authorization: `Bearer ${data.access_token}` } })
       const profile = profileResponse.ok ? await profileResponse.json() : null
-      if (profile && !profile.onboarding_complete) {
+      const isAcidAdmin = profile?.is_acidia_admin || profile?.user?.role === 'admin'
+      if (profile && !profile.onboarding_complete && !isAcidAdmin) {
         navigate('/onboarding', { replace: true })
         return
       }
