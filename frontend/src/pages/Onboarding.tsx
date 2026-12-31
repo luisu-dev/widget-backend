@@ -32,9 +32,7 @@ export default function Onboarding() {
   const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce' | 'founders'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
   const [openIntegration, setOpenIntegration] = useState<string | null>(null)
-  const [tenantSlug, setTenantSlug] = useState('')
   const [googleLoading, setGoogleLoading] = useState(false)
-  const [stripeLoading, setStripeLoading] = useState(false)
   const [connectionError, setConnectionError] = useState('')
   const [useContactForNotifications, setUseContactForNotifications] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -50,7 +48,6 @@ export default function Onboarding() {
         if (profile.onboarding_complete || profile.is_acidia_admin || profile.user?.role === 'admin') { navigate('/dashboard', { replace: true }); return }
         const saved = { ...(profile.onboarding || {}) }
         delete saved.whatsapp_business_phone
-        setTenantSlug(profile.tenant?.slug || profile.tenant_slug || '')
         setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : profile.plan === 'founders' ? 'founders' : 'starter_web')
         setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
         setUseContactForNotifications(Boolean(saved.contact_phone && saved.notification_phone === saved.contact_phone))
@@ -116,16 +113,6 @@ export default function Onboarding() {
     }
   }
 
-  const connectStripe = () => {
-    if (!tenantSlug) {
-      setConnectionError('No encontramos el espacio de tu negocio para iniciar Stripe. Actualiza la página e inténtalo de nuevo.')
-      return
-    }
-    setStripeLoading(true)
-    setConnectionError('')
-    window.location.href = `${API_BASE}/v1/admin/stripe/onboard?tenant_slug=${encodeURIComponent(tenantSlug)}&token=${encodeURIComponent(token)}`
-  }
-
   if (loading) return <main className="min-h-screen flex items-center justify-center" style={{ background: 'var(--md-background)', color: 'var(--md-on-surface)' }}>Preparando tu espacio...</main>
 
   const title = ['Tu negocio', 'Integraciones', 'Tu sitio web', 'Todo listo'][step]
@@ -166,7 +153,6 @@ export default function Onboarding() {
             <div className="space-y-3">
               {[
                 { key: 'calendar', name: 'Google Calendar', description: 'Agenda citas y recibe notificaciones.' },
-                { key: 'stripe', name: 'Stripe', description: 'Conecta la cuenta de pagos de tu negocio.' },
                 { key: 'meta', name: 'Facebook e Instagram', description: 'Conecta mensajes y comentarios de Meta.' },
                 { key: 'whatsapp', name: 'WhatsApp Business', description: 'Selecciona y autoriza tu número durante el flujo seguro de Meta.' },
               ].map(item => {
@@ -178,7 +164,6 @@ export default function Onboarding() {
                   </button>
                   {expanded && <div className="border-t p-4" style={{ borderColor: 'var(--md-outline-variant)' }}>
                     {item.key === 'calendar' && <button type="button" onClick={connectGoogleCalendar} disabled={googleLoading} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{googleLoading ? 'Conectando…' : 'Conectar Google Calendar'}</button>}
-                    {item.key === 'stripe' && <button type="button" onClick={connectStripe} disabled={stripeLoading || !tenantSlug} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{stripeLoading ? 'Abriendo Stripe…' : 'Conectar Stripe'}</button>}
                     {item.key === 'meta' && <FacebookConnect token={token} onConnectionChange={() => undefined} />}
                     {item.key === 'whatsapp' && <WhatsAppCloudConnect token={token} onConnectionChange={() => undefined} />}
                   </div>}
