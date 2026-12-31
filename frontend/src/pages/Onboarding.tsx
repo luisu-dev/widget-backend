@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
+import FacebookConnect from '../components/dashboard/FacebookConnect'
+import WhatsAppCloudConnect from '../components/WhatsAppCloudConnect'
 import { API_BASE } from '../config'
 
 type OnboardingData = {
@@ -30,6 +32,10 @@ export default function Onboarding() {
   const [step, setStep] = useState(0)
   const [planKey, setPlanKey] = useState<'starter_web' | 'ecommerce' | 'founders'>('starter_web')
   const [data, setData] = useState<OnboardingData>(initialData)
+  const [tenantSlug, setTenantSlug] = useState('')
+  const [googleLoading, setGoogleLoading] = useState(false)
+  const [stripeLoading, setStripeLoading] = useState(false)
+  const [connectionError, setConnectionError] = useState('')
   const [useContactForNotifications, setUseContactForNotifications] = useState(false)
   const [useContactForWhatsapp, setUseContactForWhatsapp] = useState(false)
   const [loading, setLoading] = useState(true)
@@ -44,6 +50,7 @@ export default function Onboarding() {
         if (!response.ok) throw new Error('No se pudo cargar tu cuenta.')
         if (profile.onboarding_complete || profile.is_acidia_admin || profile.user?.role === 'admin') { navigate('/dashboard', { replace: true }); return }
         const saved = profile.onboarding || {}
+        setTenantSlug(profile.tenant?.slug || profile.tenant_slug || '')
         setPlanKey(profile.plan === 'ecommerce' ? 'ecommerce' : profile.plan === 'founders' ? 'founders' : 'starter_web')
         setData(prev => ({ ...prev, ...saved, contact_email: saved.contact_email || profile.user?.email || '' }))
         setUseContactForNotifications(Boolean(saved.contact_phone && saved.notification_phone === saved.contact_phone))
@@ -103,6 +110,30 @@ export default function Onboarding() {
     setData(prev => ({ ...prev, whatsapp_business_phone: next ? prev.contact_phone : '' }))
   }
 
+  const connectGoogleCalendar = async () => {
+    setGoogleLoading(true)
+    setConnectionError('')
+    try {
+      const response = await fetch(`${API_BASE}/auth/google/connect`, { headers: { Authorization: `Bearer ${token}` } })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok || !result.auth_url) throw new Error(result.detail || 'No se pudo iniciar la conexión con Google Calendar.')
+      window.location.href = result.auth_url
+    } catch (err: any) {
+      setConnectionError(err.message || 'No se pudo conectar Google Calendar.')
+      setGoogleLoading(false)
+    }
+  }
+
+  const connectStripe = () => {
+    if (!tenantSlug) {
+      setConnectionError('No encontramos el espacio de tu negocio para iniciar Stripe. Actualiza la página e inténtalo de nuevo.')
+      return
+    }
+    setStripeLoading(true)
+    setConnectionError('')
+    window.location.href = `${API_BASE}/v1/admin/stripe/onboard?tenant_slug=${encodeURIComponent(tenantSlug)}&token=${encodeURIComponent(token)}`
+  }
+
   if (loading) return <main className="min-h-screen flex items-center justify-center" style={{ background: 'var(--md-background)', color: 'var(--md-on-surface)' }}>Preparando tu espacio...</main>
 
   const title = ['Tu negocio', 'Integraciones', 'Tu sitio web', 'Todo listo'][step]
@@ -143,18 +174,26 @@ export default function Onboarding() {
             </button>
           </>}
 
-          {step === 1 && <div className="space-y-3">
-            {[
-              ['Google Calendar', 'Agenda citas y recibe notificaciones.'],
-              ['Stripe', 'Acepta pagos y administra tu catálogo interno.'],
-              ['Facebook e Instagram', 'Conecta mensajes y comentarios de Meta.'],
-              ['WhatsApp Business', 'Atiende conversaciones desde WhatsApp.'],
-              ...(planKey === 'ecommerce' ? [
-                ['Shopify', 'Sincroniza tu tienda y catálogo.'],
-                ['Mercado Libre', 'Gestiona preguntas y respuestas de tus publicaciones.'],
-              ] : []),
-            ].map(([name, description]) => <div key={name} className="rounded-xl p-4 border flex items-start gap-3" style={{ borderColor: 'var(--md-outline-variant)' }}><span className="mt-1 h-2 w-2 rounded-full" style={{ background: 'var(--md-primary)' }} /><div><p className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>{name}</p><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>{description}</p></div><span className="ml-auto text-xs" style={{ color: 'var(--md-on-surface-variant)' }}>Opcional</span></div>)}
-            <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Puedes conectar cada servicio desde la sección Integraciones de Acid Dash. No necesitas tenerlos listos para continuar.</p>
+          {step === 1 && <div className="space-y-4">
+            <p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta tus cuentas ahora. Cada conexión es opcional y puedes configurarla después desde Acid Dash.</p>
+            <div className="space-y-3">
+              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Google Calendar</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Agenda citas y recibe notificaciones.</p></div>
+                <button type="button" onClick={connectGoogleCalendar} disabled={googleLoading} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{googleLoading ? 'Conectando…' : 'Conectar Google Calendar'}</button>
+              </section>
+              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Stripe</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta la cuenta de pagos de tu negocio.</p></div>
+                <button type="button" onClick={connectStripe} disabled={stripeLoading || !tenantSlug} className="md-btn-outlined px-4 py-2 disabled:opacity-50">{stripeLoading ? 'Abriendo Stripe…' : 'Conectar Stripe'}</button>
+              </section>
+              <section className="rounded-xl border p-4 space-y-3" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                <div><h3 className="font-semibold" style={{ color: 'var(--md-on-surface)' }}>Facebook e Instagram</h3><p className="text-sm" style={{ color: 'var(--md-on-surface-variant)' }}>Conecta mensajes y comentarios de Meta.</p></div>
+                <FacebookConnect token={token} onConnectionChange={() => undefined} />
+              </section>
+              <section className="rounded-xl border p-4" style={{ borderColor: 'var(--md-outline-variant)' }}>
+                <WhatsAppCloudConnect token={token} onConnectionChange={() => undefined} />
+              </section>
+            </div>
+            {connectionError && <p className="text-sm" style={{ color: 'var(--md-error)' }}>{connectionError}</p>}
           </div>}
 
           {step === 2 && <>
